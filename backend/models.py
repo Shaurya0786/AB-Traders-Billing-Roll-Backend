@@ -1,7 +1,8 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 from uuid import uuid4
-from sqlalchemy import String, Integer, Float, Text, DateTime, Boolean, ForeignKey
+from sqlalchemy import String, Integer, Float, Text, DateTime, Boolean, ForeignKey, Numeric
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -62,3 +63,30 @@ class InquiryItem(Base):
     product_slug: Mapped[str] = mapped_column(String(255), nullable=False)
     product_name: Mapped[str] = mapped_column(String(255), nullable=False)
     boxes: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PricingSetting(Base):
+    """One number the staff quote uses (a rate, a margin, the GST rate, a minimum order), by name. The owner edits
+    these in Supabase; they never leave the server (the quote endpoint returns worked-out prices only)."""
+    __tablename__ = "pricing_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
+    note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+
+class PricingItem(Base):
+    """A choice in the staff quote, with its own numbers: a thermal roll size (kind 'thermal': roll_type '2' or '3',
+    length_mm, per_box), a label material (kind 'label': base_price = rate), a ribbon size (kind 'ribbon':
+    base_price per roll) or butter paper (kind 'butter': base_price per kg)."""
+    __tablename__ = "pricing_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    label: Mapped[str] = mapped_column(String(100), nullable=False)
+    roll_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    length_mm: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2), nullable=True)
+    per_box: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    base_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
