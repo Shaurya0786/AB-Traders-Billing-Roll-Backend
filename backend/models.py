@@ -77,15 +77,17 @@ class PricingSetting(Base):
 
 class PricingItem(Base):
     """A choice in the staff quote, with its own numbers: a thermal roll size (kind 'thermal': roll_type '2' or '3',
-    length_mm, per_box), a label material (kind 'label': base_price = rate), a ribbon size (kind 'ribbon':
-    base_price per roll) or butter paper (kind 'butter': base_price per kg)."""
+    length_m, per_box), a label material (kind 'label': base_price = rate), a ribbon size (kind 'ribbon':
+    base_price per roll) or butter paper (kind 'butter': base_price per kg).
+    The lowest prices staff may offer are pricing_settings floor_dealer and floor_retail (cost x each); optional."""
     __tablename__ = "pricing_items"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     kind: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     label: Mapped[str] = mapped_column(String(100), nullable=False)
     roll_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
-    length_mm: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2), nullable=True)
+    # the roll's paper length in metres, as priced (the database column is named length_mm)
+    length_m: Mapped[Optional[Decimal]] = mapped_column("length_mm", Numeric(10, 2), nullable=True)
     per_box: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     base_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
