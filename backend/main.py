@@ -8,6 +8,7 @@ from .database import engine, Base
 from .products import router as products_router
 from .inquiries import router as inquiries_router
 from .stats import router as stats_router
+from .quotes import router as quotes_router
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
 
 app = FastAPI(title="Thermal Paper Backend")
@@ -27,7 +28,7 @@ app.add_middleware(
     allow_origin_regex=os.getenv("ALLOWED_ORIGIN_REGEX", r"https://roll-ready-custom[a-z0-9-]*\.vercel\.app"),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Admin-Key", "X-Staff-Key"],
 )
 app.add_middleware(SQLAlchemyMiddleware)
 
@@ -42,6 +43,7 @@ async def init_tables():
 app.include_router(inquiries_router.router)
 app.include_router(products_router.router)
 app.include_router(stats_router.router)
+app.include_router(quotes_router.router)
 
 @app.get("/health")
 async def health_check():

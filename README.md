@@ -12,6 +12,7 @@ stored in Supabase Postgres (`DATABASE_URL`), with an email to the owner for eac
 | `ALLOWED_ORIGINS` | Sites a browser may call the API from, comma separated | thermalpaperlabels.com, www., localhost |
 | `ALLOWED_ORIGIN_REGEX` | Pattern for preview sites | `https://roll-ready-custom*.vercel.app` |
 | `INQUIRY_RATE_LIMIT`, `INQUIRY_RATE_WINDOW` | Enquiries allowed per visitor, per seconds | 5 per 600 |
+| `STAFF_API_KEY` | The staff password for the staff quote (header `X-Staff-Key`). Unset: the staff quote is off. | unset |
 | `GMAIL_SENDER`, `GMAIL_APP_PASSWORD`, `NOTIFY_EMAIL` | Enquiry email | unset: no email |
 | `SQL_ECHO` | `1` logs every SQL query (local debugging only; it logs customer details) | off |
 
@@ -20,6 +21,9 @@ stored in Supabase Postgres (`DATABASE_URL`), with an email to the owner for eac
 - `GET /products`, `GET /products/{id or slug}`: public.
 - `POST /products`, `PATCH /products/{id or slug}`, `DELETE /products/{id or slug}`: need `X-Admin-Key`.
 - `POST /inquiries`: public, rate limited, field lengths checked.
+- `GET /staff/quote/options`, `POST /staff/quote`: need `X-Staff-Key`. The staff quote: prices with 18% GST and freight
+  as their own lines, worked out from the `pricing_settings` and `pricing_items` tables. The rates stay in the database
+  (this repository is public, so they are never in the code); the endpoints return worked-out prices only.
 - `GET /stats`, `GET /health`.
 
 ## Local run and tests
