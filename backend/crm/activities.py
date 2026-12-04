@@ -1,0 +1,281 @@
+"""Logging a call, visit, WhatsApp or meeting with a lead, and the home screen (To log, Follow-ups, Sales this month).
+
+Least typing: an outcome is one tap, and it sets the next follow-up date and Hot/Warm/Cold by itself (both can be
+changed). A remark is required on every call, visit, WhatsApp and meeting: a ready remark, a voice note typed by the
+phone, or one line. A visit's location is saved only when the visit is started or logged, never tracked."""
+from datetime import date, timedelta
+from decimal import Decimal
+from statistics import median
+from typing import Literal, Optional
+from uuid import UUID
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from ..database import session
+from . import auth, followups
+from .auth import Current, audit, utcnow
+from .common import err, iso, money_text, today
+from .leads import HOT_FIRST, contacts_of, get_lead, lead_out, names, sale_out
+from .models import Activity, Lead, Sale
+
+router = APIRouter(prefix="/crm", tags=["crm"])
+
+LOGGED_KINDS = ("call", "visit", "whatsapp", "meeting")
+OUTCOMES = ("interested", "call_back", "no_answer", "not_interested", "sold")
+NO_ANSWER_COLD = 3   # this many calls in a row with no answer make a lead cold
+
+# outcome -> (days to the next follow-up, or None to clear it; temperature; status)
+RULES = {
+    "interested": (3, "hot", "interested"),
+    "call_back": (1, "warm", "followup"),
+    "no_answer": (1, None, None),
+    "not_interested": (None, "cold", "not_interested"),
+    "sold": (None, "hot", None),   # the sale itself is logged with its amount (sales.py), which marks it won
+}
+
+
+class ActivityIn(BaseModel):
+    kind: Literal["call", "visit", "whatsapp", "meeting", "note"]
+    outcome: Optional[Literal["interested", "call_back", "no_answer", "not_interested", "sold"]] = None
+    remark: Optional[str] = Field(None, max_length=2000)
+    pending: bool = False                 # started now (a visit checked in at, a call dialled), logged later
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
+    accuracy_m: Optional[float] = Field(None, ge=0, le=100000)
+    followup_on: Optional[str] = None     # a date (YYYY-MM-DD) to use instead of the outcome's, or "none"
+    temperature: Optional[Literal["hot", "warm", "cold"]] = None
+
+
+class ActivityDone(BaseModel):
+    outcome: Literal["interested", "call_back", "no_answer", "not_interested", "sold"]
+    remark: Optional[str] = Field(None, max_length=2000)
+    followup_on: Optional[str] = None
+    temperature: Optional[Literal["hot", "warm", "cold"]] = None
+
+
+def parse_followup(raw: Optional[str]):
+    """None: use the outcome's date. "none": no follow-up. Otherwise a date."""
+    if raw is None:
+        return ...
+    if raw == "none":
+        return None
+    try:
+        d = date.fromisoformat(raw)
+    except ValueError:
+        raise err(422, "Pick a follow-up date.", "bad_date")
+    if d < today():
+        raise err(422, "The follow-up date is in the past.", "bad_date")
+    return d
+
+
+def need_remark(kind: str, remark: Optional[str]) -> str:
+    text = (remark or "").strip()
+    if kind in LOGGED_KINDS and not text:
+        raise err(422, "Add a remark: pick one, speak it, or type one line.", "remark_required")
+    return text
+
+
+def apply_outcome(lead: Lead, outcome: str, user_id, followup, temperature) -> None:
+    """What an outcome does to the lead."""
+    days, temp, status = RULES[outcome]
+    if outcome == "no_answer":
+        lead.no_answer_count = (lead.no_answer_count or 0) + 1
+        if lead.no_answer_count >= NO_ANSWER_COLD:
+            temp = "cold"
+    else:
+        lead.no_answer_count = 0
+    if followup is ...:
+        lead.next_followup_on = today() + timedelta(days=days) if days is not None else None
+    else:
+        lead.next_followup_on = followup
+    if temperature:
+        lead.temperature = temperature
+    elif temp:
+        lead.temperature = temp
+    # a customer (won) stays a customer; anything else takes the outcome's status (a lost lead is reopened)
+    if status and lead.status != "won":
+        if lead.status == "lost":
+            lead.lost_reason = lead.lost_note = None
+        lead.status = status
+    lead.last_contact_at, lead.last_contact_by = utcnow(), user_id
+    lead.updated_at = utcnow()
+
+
+def activity_out(a: Activity, who: dict) -> dict:
+    return {"id": str(a.id), "lead_id": str(a.lead_id), "kind": a.kind, "state": a.state, "outcome": a.outcome,
+            "remark": a.remark, "by": who.get(a.user_id), "at": iso(a.created_at), "done_at": iso(a.done_at),
+            "has_location": a.lat is not None}
+
+
+@router.post("/leads/{lead_id}/activities", status_code=201)
+async def log_activity(lead_id: UUID, body: ActivityIn, current: Current = Depends(auth.staff)):
+    lead = await get_lead(lead_id, current)
+    now = utcnow()
+    a = Activity(lead_id=lead.id, user_id=current.user.id, kind=body.kind, created_at=now,
+                 lat=body.lat, lng=body.lng, accuracy_m=body.accuracy_m if body.lat is not None else None)
+    if body.pending:
+        if body.kind not in LOGGED_KINDS:
+            raise err(422, "Only a call, visit, WhatsApp or meeting can be logged later.", "bad_kind")
+        a.state = "pending"
+        a.remark = (body.remark or "").strip() or None
+        if body.kind == "visit":   # checked in: counts as contact now
+            lead.last_contact_at, lead.last_contact_by = now, current.user.id
+    else:
+        a.remark = need_remark(body.kind, body.remark) or None
+        a.state, a.done_at = "done", now
+        if body.kind in LOGGED_KINDS:
+            if not body.outcome:
+                raise err(422, "Pick what happened.", "outcome_required")
+            a.outcome = body.outcome
+            apply_outcome(lead, body.outcome, current.user.id, parse_followup(body.followup_on), body.temperature)
+            await followups.track(lead, current.user.id, contact=True)
+        elif body.temperature:
+            lead.temperature = body.temperature
+    session.add(a)
+    await session.flush()
+    await audit(current.user.id, "activity_logged", "lead", lead.id, kind=a.kind, outcome=a.outcome, state=a.state)
+    await session.commit()
+    return {"activity": activity_out(a, await names()),
+            "lead": lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), await names())}
+
+
+@router.post("/activities/{activity_id}/done")
+async def finish_activity(activity_id: UUID, body: ActivityDone, current: Current = Depends(auth.staff)):
+    """Log the outcome of a call or visit that was started earlier (it was waiting in To log)."""
+    a = await session.get(Activity, activity_id)
+    if not a or not auth.owns(current, a.user_id):
+        raise err(404, "Nothing to log here.", "not_found")
+    if a.state != "pending":
+        raise err(409, "This is already logged.", "done")
+    lead = await get_lead(a.lead_id, current)
+    a.remark = need_remark(a.kind, body.remark or a.remark)
+    a.outcome, a.state, a.done_at = body.outcome, "done", utcnow()
+    apply_outcome(lead, body.outcome, current.user.id, parse_followup(body.followup_on), body.temperature)
+    await followups.track(lead, current.user.id, contact=True)
+    await audit(current.user.id, "activity_logged", "lead", lead.id, kind=a.kind, outcome=a.outcome, state="done")
+    await session.commit()
+    who = await names()
+    return {"activity": activity_out(a, who), "lead": lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), who)}
+
+
+@router.delete("/activities/{activity_id}")
+async def drop_pending(activity_id: UUID, current: Current = Depends(auth.staff)):
+    """A call or visit started by mistake: remove it while it is still waiting to be logged."""
+    a = await session.get(Activity, activity_id)
+    if not a or not auth.owns(current, a.user_id):
+        raise err(404, "Nothing to remove here.", "not_found")
+    if a.state != "pending":
+        raise err(409, "A logged entry stays on the timeline.", "done")
+    await session.delete(a)
+    await session.commit()
+    return {"ok": True}
+
+
+# ---------- home ----------
+
+def month_bounds(d):
+    start = d.replace(day=1)
+    end = (start + timedelta(days=32)).replace(day=1)
+    return start, end
+
+
+async def reorders_due(current: Current, limit_day) -> list:
+    """Customers who usually reorder by now: two or more sales, and the usual gap since the last one has passed.
+    An internal reminder; nothing is sent to the customer."""
+    q = select(Sale.lead_id, Sale.sale_on).join(Lead, Lead.id == Sale.lead_id).where(Lead.status != "lost", Sale.approval == "approved")
+    q = auth.own_rows(q, Lead.assigned_to, current)
+    by_lead: dict = {}
+    for lead_id, on in (await session.execute(q.order_by(Sale.sale_on))).all():
+        by_lead.setdefault(lead_id, []).append(on)
+    due = []
+    for lead_id, dates in by_lead.items():
+        dates = sorted(set(dates))
+        if len(dates) < 2:
+            continue
+        gap = median([(b - a).days for a, b in zip(dates, dates[1:])])
+        if gap < 1:
+            continue
+        expected = dates[-1] + timedelta(days=round(gap))
+        if expected <= limit_day:
+            due.append((lead_id, expected, round(gap), dates[-1]))
+    return due
+
+
+@router.get("/home")
+async def home(current: Current = Depends(auth.staff)):
+    """The three blocks of the first screen."""
+    from .bank import morning_top_up   # bank imports leads; imported here to keep the module order simple
+    await morning_top_up(current)
+    t = today()
+    who = await names()
+
+    # To log: calls and visits started but not logged, and new leads given to this person with nothing logged yet
+    pend = (await session.execute(
+        select(Activity).where(Activity.state == "pending", Activity.user_id == current.user.id).order_by(Activity.created_at)
+    )).scalars().all()
+    touched = select(Activity.lead_id).where(Activity.kind.in_(LOGGED_KINDS))
+    fresh_q = select(Lead).where(Lead.status == "new", Lead.assigned_to == current.user.id, Lead.id.not_in(touched))
+    fresh = (await session.execute(fresh_q.order_by(Lead.created_at.desc()).limit(50))).scalars().all()
+
+    # Follow-ups: due today or overdue (overdue first), then reorder reminders
+    fq = select(Lead).where(Lead.next_followup_on <= t, Lead.status.not_in(("lost", "not_interested")))
+    fq = auth.own_rows(fq, Lead.assigned_to, current)
+    follow = (await session.execute(fq.order_by(Lead.next_followup_on, HOT_FIRST).limit(200))).scalars().all()
+    reorder = await reorders_due(current, t)
+    follow_ids = {l.id for l in follow}
+    reorder = [r for r in reorder if r[0] not in follow_ids]
+    reorder_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([r[0] for r in reorder])))).scalars()} if reorder else {}
+
+    all_ids = [a.lead_id for a in pend] + [l.id for l in fresh] + [l.id for l in follow] + list(reorder_leads)
+    cs = await contacts_of(list(set(all_ids)))
+    pend_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([a.lead_id for a in pend])))).scalars()} if pend else {}
+
+    # Sales this month (by the Indian date): admins see everyone's, with each person's share
+    start, end = month_bounds(t)
+    sq = select(Sale).where(Sale.sale_on >= start, Sale.sale_on < end, Sale.approval == "approved")
+    sq = auth.own_rows(sq, Sale.closed_by, current)
+    sales = (await session.execute(sq)).scalars().all()
+    # requests waiting for an admin: admins get them in To log; staff see the total of their own
+    wq = select(Sale).where(Sale.approval == "pending")
+    wq = auth.own_rows(wq, Sale.closed_by, current)
+    waiting = (await session.execute(wq.order_by(Sale.created_at))).scalars().all()
+    wait_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([w.lead_id for w in waiting])))).scalars()} if waiting else {}
+    cs.update(await contacts_of([i for i in wait_leads if i not in cs]))
+    total = sum((s.amount for s in sales), Decimal("0"))
+    received = sum((s.received for s in sales), Decimal("0"))
+    people: dict = {}
+    for s in sales:
+        p = people.setdefault(s.closed_by, {"name": who.get(s.closed_by, "—"), "amount": Decimal("0"), "count": 0})
+        p["amount"] += s.amount
+        p["count"] += 1
+
+    def brief(l: Lead, **extra) -> dict:
+        c = cs.get(l.id, [])
+        return {"id": str(l.id), "firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None,
+                "phone_display": c[0].phone_display if c else None, "status": l.status, "temperature": l.temperature,
+                "next_followup_on": l.next_followup_on.isoformat() if l.next_followup_on else None,
+                "assigned_name": who.get(l.assigned_to), **extra}
+
+    return {
+        "today": t.isoformat(),
+        "to_log": {
+            "pending": [{**activity_out(a, who), "lead": brief(pend_leads[a.lead_id])} for a in pend if a.lead_id in pend_leads],
+            "new_leads": [brief(l) for l in fresh],
+            "approvals": [{**sale_out(w, who), "lead": brief(wait_leads[w.lead_id])} for w in waiting if w.lead_id in wait_leads]
+                         if current.is_admin else [],
+        },
+        "followups": {
+            "due": [brief(l, overdue_days=(t - l.next_followup_on).days) for l in follow],
+            "reorders": [brief(reorder_leads[lid], expected_on=exp.isoformat(), usual_gap_days=gap, last_sale_on=last.isoformat())
+                         for lid, exp, gap, last in sorted(reorder, key=lambda r: r[1]) if lid in reorder_leads],
+        },
+        "sales_month": {
+            "month": start.strftime("%Y-%m"), "amount": money_text(total), "count": len(sales),
+            "received": money_text(received), "pending": money_text(total - received),
+            "awaiting": {"amount": money_text(sum((w.amount for w in waiting), Decimal("0"))), "count": len(waiting)},
+            "by_person": [{"name": p["name"], "amount": money_text(p["amount"]), "count": p["count"]}
+                          for p in sorted(people.values(), key=lambda p: -p["amount"])] if current.is_admin else None,
+        },
+    }
