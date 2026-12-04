@@ -34,6 +34,10 @@ class InquiryService:
         result = InquirySerializer().dump(db_inquiry)
         result["items"] = [{"product_slug": i.product_slug, "product_name": i.product_name, "boxes": i.boxes} for i in items]
 
+        # the enquiry is saved; now it becomes a lead in the CRM (never fails the enquiry)
+        from ..crm.enquiries import enquiry_to_lead
+        await enquiry_to_lead(result)
+
         # Fire-and-forget — returns response immediately, email sends in background
         asyncio.create_task(self.notification_service.send_email(result))
 
