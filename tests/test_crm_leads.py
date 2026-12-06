@@ -576,3 +576,18 @@ def test_staff_email_is_optional_and_checked(client, admin):
     uid = r.json()["user"]["id"]
     assert client.patch(f"/crm/staff/{uid}", headers=bearer(admin), json={"email": "not-an-email"}).status_code == 422
     assert client.patch(f"/crm/staff/{uid}", headers=bearer(admin), json={"clear_email": True}).json()["user"]["email"] is None
+
+
+def test_leads_pages_of_ten_hold_each_lead_once(client, admin):
+    for i in range(23):
+        assert client.post("/crm/leads", headers=bearer(admin), json={"phone": f"90000985{i:02d}", "firm": f"Paged Shop {i}"}).status_code == 201
+    seen, total, page = [], None, 1
+    while True:
+        r = client.get("/crm/leads", params={"q": "Paged Shop", "page": page, "per_page": 10}, headers=bearer(admin)).json()
+        total = r["total"]
+        if not r["leads"]:
+            break
+        assert len(r["leads"]) <= 10
+        seen += [l["id"] for l in r["leads"]]
+        page += 1
+    assert total == 23 and len(seen) == 23 and len(set(seen)) == 23
