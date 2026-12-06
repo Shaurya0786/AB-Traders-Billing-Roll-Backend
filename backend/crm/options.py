@@ -49,7 +49,7 @@ async def all_options(current: Current = Depends(auth.staff)):
         if o.active or current.is_admin:
             out.setdefault(o.kind, []).append({"id": str(o.id), "value": o.value, "active": o.active})
     return {"lists": out, "recent_contact_days": RECENT_CONTACT_DAYS,
-            "outcomes": ["interested", "call_back", "no_answer", "not_interested", "sold"]}
+            "outcomes": ["interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint"]}
 
 
 class OptionIn(BaseModel):

@@ -23,7 +23,7 @@ from .models import Activity, Lead, Sale
 router = APIRouter(prefix="/crm", tags=["crm"])
 
 LOGGED_KINDS = ("call", "visit", "whatsapp", "meeting")
-OUTCOMES = ("interested", "call_back", "no_answer", "not_interested", "sold")
+OUTCOMES = ("interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint")
 NO_ANSWER_COLD = 3   # this many calls in a row with no answer make a lead cold
 
 # outcome -> (days to the next follow-up, or None to clear it; temperature; status)
@@ -33,12 +33,15 @@ RULES = {
     "no_answer": (1, None, None),
     "not_interested": (None, "cold", "not_interested"),
     "sold": (None, "hot", None),   # the sale itself is logged with its amount (sales.py), which marks it won
+    # talking to a customer: all is well (check again in a month), or a complaint to sort out (tomorrow)
+    "all_good": (30, None, None),
+    "complaint": (1, None, None),
 }
 
 
 class ActivityIn(BaseModel):
     kind: Literal["call", "visit", "whatsapp", "meeting", "note"]
-    outcome: Optional[Literal["interested", "call_back", "no_answer", "not_interested", "sold"]] = None
+    outcome: Optional[Literal["interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint"]] = None
     remark: Optional[str] = Field(None, max_length=2000)
     pending: bool = False                 # started now (a visit checked in at, a call dialled), logged later
     lat: Optional[float] = Field(None, ge=-90, le=90)
@@ -49,7 +52,7 @@ class ActivityIn(BaseModel):
 
 
 class ActivityDone(BaseModel):
-    outcome: Literal["interested", "call_back", "no_answer", "not_interested", "sold"]
+    outcome: Literal["interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint"]
     remark: Optional[str] = Field(None, max_length=2000)
     followup_on: Optional[str] = None
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
