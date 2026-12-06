@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from ..database import session
 from . import auth, followups
@@ -212,9 +212,12 @@ async def home(current: Current = Depends(auth.staff)):
     who = await names()
 
     # To log: calls and visits started but not logged, and new leads given to this person with nothing logged yet
-    pend = (await session.execute(
-        select(Activity).where(Activity.state == "pending", Activity.user_id == current.user.id).order_by(Activity.created_at)
-    )).scalars().all()
+    pend_rows = (await session.execute(
+        select(Activity, Lead).join(Lead, Lead.id == Activity.lead_id)
+        .where(Activity.state == "pending", Activity.user_id == current.user.id).order_by(Activity.created_at)
+    )).all()
+    pend = [a for a, _ in pend_rows]
+    pend_leads = {l.id: l for _, l in pend_rows}
     touched = select(Activity.lead_id).where(Activity.kind.in_(LOGGED_KINDS))
     fresh_q = select(Lead).where(Lead.status == "new", Lead.assigned_to == current.user.id, Lead.id.not_in(touched))
     fresh = (await session.execute(fresh_q.order_by(Lead.created_at.desc()).limit(50))).scalars().all()
@@ -226,23 +229,27 @@ async def home(current: Current = Depends(auth.staff)):
     reorder = await reorders_due(current, t)
     follow_ids = {l.id for l in follow}
     reorder = [r for r in reorder if r[0] not in follow_ids]
-    reorder_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([r[0] for r in reorder])))).scalars()} if reorder else {}
 
-    all_ids = [a.lead_id for a in pend] + [l.id for l in fresh] + [l.id for l in follow] + list(reorder_leads)
-    cs = await contacts_of(list(set(all_ids)))
-    pend_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([a.lead_id for a in pend])))).scalars()} if pend else {}
-
-    # Sales this month (by the Indian date): admins see everyone's, with each person's share
+    # Sales this month (by the Indian date): admins see everyone's, with each person's share; and requests waiting for
+    # an admin (admins get them in To log; staff see the total of their own). One trip for both.
     start, end = month_bounds(t)
-    sq = select(Sale).where(Sale.sale_on >= start, Sale.sale_on < end, Sale.approval == "approved")
+    sq = select(Sale).where(or_(and_(Sale.sale_on >= start, Sale.sale_on < end, Sale.approval == "approved"),
+                                Sale.approval == "pending"))
     sq = auth.own_rows(sq, Sale.closed_by, current)
-    sales = (await session.execute(sq)).scalars().all()
-    # requests waiting for an admin: admins get them in To log; staff see the total of their own
-    wq = select(Sale).where(Sale.approval == "pending")
-    wq = auth.own_rows(wq, Sale.closed_by, current)
-    waiting = (await session.execute(wq.order_by(Sale.created_at))).scalars().all()
-    wait_leads = {l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_([w.lead_id for w in waiting])))).scalars()} if waiting else {}
-    cs.update(await contacts_of([i for i in wait_leads if i not in cs]))
+    both = (await session.execute(sq.order_by(Sale.created_at))).scalars().all()
+    sales = [x for x in both if x.approval == "approved"]
+    waiting = [x for x in both if x.approval == "pending"]
+
+    # the leads not loaded yet (reorders, approvals) in one trip, then every lead's contacts in one
+    known = {l.id: l for l in fresh + follow}
+    known.update(pend_leads)
+    missing = {r[0] for r in reorder} | {w.lead_id for w in waiting}
+    missing -= set(known)
+    if missing:
+        known.update({l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_(missing)))).scalars()})
+    reorder_leads = {r[0]: known[r[0]] for r in reorder if r[0] in known}
+    wait_leads = {w.lead_id: known[w.lead_id] for w in waiting if w.lead_id in known}
+    cs = await contacts_of(list({*pend_leads, *(l.id for l in fresh), *(l.id for l in follow), *reorder_leads, *wait_leads}))
     total = sum((s.amount for s in sales), Decimal("0"))
     received = sum((s.received for s in sales), Decimal("0"))
     people: dict = {}
