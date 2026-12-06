@@ -18,8 +18,14 @@ def require_admin(x_admin_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="Missing or wrong admin key.")
 
 
-def require_staff(x_staff_key: str | None = Header(default=None)) -> None:
-    """The staff quote needs the X-Staff-Key header to match STAFF_API_KEY (the staff password). Unset: it is off."""
+async def require_staff(x_staff_key: str | None = Header(default=None),
+                        authorization: str | None = Header(default=None)) -> None:
+    """The staff quote needs a CRM login (Authorization: Bearer, any active person), or the X-Staff-Key header to
+    match STAFF_API_KEY (the shared staff password). With neither, it is off."""
+    if authorization and authorization.lower().startswith("bearer "):
+        from .crm.auth import _current
+        await _current(authorization)   # 401 with the reason if the login has ended
+        return
     expected = os.getenv("STAFF_API_KEY")
     if not expected:
         raise HTTPException(status_code=403, detail="Staff quotes are switched off on this server.")

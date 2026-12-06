@@ -4,11 +4,14 @@ import uuid
 
 from fastapi import FastAPI, Request
 
-from .database import engine, Base
+from .database import async_session_factory, engine, Base
 from .products import router as products_router
 from .inquiries import router as inquiries_router
 from .stats import router as stats_router
 from .quotes import router as quotes_router
+from .crm import activities as crm_activities, bank as crm_bank, entries as crm_entries, importer as crm_importer, leads as crm_leads
+from .crm import options as crm_options, router_auth as crm_auth_router, sales as crm_sales
+from .crm.models import CRM_TABLES
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
 
 app = FastAPI(title="Thermal Paper Backend")
@@ -28,7 +31,7 @@ app.add_middleware(
     allow_origin_regex=os.getenv("ALLOWED_ORIGIN_REGEX", r"https://roll-ready-custom[a-z0-9-]*\.vercel\.app"),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Admin-Key", "X-Staff-Key"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Key", "X-Staff-Key"],
 )
 app.add_middleware(SQLAlchemyMiddleware)
 
@@ -37,6 +40,13 @@ app.add_middleware(SQLAlchemyMiddleware)
 async def init_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            # Supabase's public REST API can read any table without row-level security; with it on and no policies,
+            # that API sees nothing. This backend logs in as the table owner, which RLS does not restrict.
+            for table in CRM_TABLES:
+                await conn.exec_driver_sql(f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY')
+    async with async_session_factory() as db:
+        await crm_options.seed_defaults(db)   # the lead sheet's lists, the first time only
     logger.info("Tables created.")
 
 # Include Routers
@@ -44,6 +54,14 @@ app.include_router(inquiries_router.router)
 app.include_router(products_router.router)
 app.include_router(stats_router.router)
 app.include_router(quotes_router.router)
+app.include_router(crm_auth_router.router)
+app.include_router(crm_options.router)
+app.include_router(crm_leads.router)
+app.include_router(crm_activities.router)
+app.include_router(crm_sales.router)
+app.include_router(crm_importer.router)
+app.include_router(crm_entries.router)
+app.include_router(crm_bank.router)
 
 @app.get("/health")
 async def health_check():
