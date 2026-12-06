@@ -15,6 +15,7 @@ DEFAULTS = {
     "product": ["Thermal rolls", "Labels", "Wax ribbon", "Computer paper", "Butter paper", "Other"],
     "remark": ["Asked for rates", "Will order next week", "Price too high", "Using another supplier", "Send samples"],
     "lost_reason": ["Price", "Freight", "Quality", "Delivery time", "Bought elsewhere", "Other"],
+    "sheet_type": [],   # the admins' own names for their lead lists; a new one typed at import is added here
 }
 KINDS = tuple(DEFAULTS)
 
@@ -32,6 +33,14 @@ async def seed_defaults(db) -> None:
         for n, v in enumerate(values):
             db.add(Option(kind=kind, value=v, sort=n, active=True))
     await db.commit()
+
+
+async def ensure(kind: str, value: str) -> None:
+    """Put a value on a list if it is not there yet (the caller commits)."""
+    if (await session.execute(select(Option).where(Option.kind == kind, func.lower(Option.value) == value.lower()))).first():
+        return
+    top = (await session.execute(select(func.max(Option.sort)).where(Option.kind == kind))).scalar_one() or 0
+    session.add(Option(kind=kind, value=value, sort=top + 1, active=True))
 
 
 async def values(kind: str) -> list[str]:

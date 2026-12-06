@@ -29,6 +29,7 @@ class StaffUser(Base):
     kind: Mapped[str] = mapped_column(String(10), nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     daily_leads: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)   # new leads from the bank each day
+    daily_sheet_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)   # ...only of this sheet type
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
@@ -93,6 +94,8 @@ class Lead(Base):
     address: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     source: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    sheet_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)       # the kind of list it came in on
+    sheet: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)            # the list itself (import name)
     product: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)          # the requirement
     quantity_value: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)   # as staff wrote it
     price_quoted: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)     # from the sheet; new quotes are rows in crm_quotes

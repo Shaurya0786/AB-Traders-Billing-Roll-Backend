@@ -22,6 +22,7 @@ ADMIN_ONLY = {
     ("POST", "/crm/sales/{sale_id}/approve"), ("POST", "/crm/sales/{sale_id}/reject"),
     ("GET", "/crm/reports"), ("GET", "/crm/reports/person/{staff_id}"), ("GET", "/crm/entries/csv"), ("POST", "/crm/import/preview"), ("POST", "/crm/import/commit"),
     ("GET", "/crm/bank"), ("POST", "/crm/bank/give"), ("POST", "/crm/bank/daily"), ("POST", "/crm/bank/take-back"),
+    ("POST", "/crm/bank/sheet-type"),
 }
 
 

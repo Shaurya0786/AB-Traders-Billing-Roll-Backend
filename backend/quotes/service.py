@@ -179,7 +179,7 @@ class QuoteService:
                         + s["computer_mcont"] + s["computer_ab_margin"])
             cost = per_1000 * sheets / 1000
             margin = s["computer_margin"]
-            floor = s.get("computer_floor")  # lowest = cost x this (cost + 10%), dealer and retail alike; optional
+            floor = s.get("computer_floor")  # lowest = cost x this, dealer and retail alike; optional
             unit_name = "packet"
             title = f"Computer paper {plain(q.length_in)} × {plain(q.width_in)} in · {q.paper_gsm} gsm · single part"
             unit_note = f"{count(sheets)} sheets a packet"
