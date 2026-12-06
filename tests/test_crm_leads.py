@@ -198,6 +198,38 @@ def test_a_visit_is_started_then_logged_and_shows_in_to_log(client, admin):
     assert client.get("/crm/home", headers=bearer(tok)).json()["to_log"]["pending"] == []
 
 
+def test_a_visit_whatsapp_and_call_on_one_lead_are_logged_with_one_result(client, admin):
+    tok, _ = person(client, admin, "fieldz")
+    lead = new_lead(client, tok, "9000019903", firm="Together Firm")
+    ids = [client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(tok), json={"kind": k, "pending": True}).json()["activity"]["id"]
+           for k in ("visit", "whatsapp", "call")]
+    admins = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(admin), json={"kind": "call", "pending": True}).json()["activity"]["id"]
+    other_lead = new_lead(client, tok, "9000019904", firm="Other Firm")
+    elsewhere = client.post(f"/crm/leads/{other_lead['id']}/activities", headers=bearer(tok), json={"kind": "call", "pending": True}).json()["activity"]["id"]
+    r = client.post(f"/crm/activities/{ids[0]}/done", headers=bearer(tok), json={"outcome": "interested", "remark": "Met and sent rates"})
+    assert r.status_code == 200 and sorted(a["id"] for a in r.json()["also"]) == sorted(ids[1:])
+    timeline = client.get(f"/crm/leads/{lead['id']}", headers=bearer(tok)).json()["timeline"]
+    mine = [t for t in timeline if t["id"] in ids]
+    assert len(mine) == 3 and all(t["state"] == "done" and t["outcome"] == "interested" and t["remark"] == "Met and sent rates" for t in mine)
+    # another lead's call still waits
+    assert [p["id"] for p in client.get("/crm/home", headers=bearer(tok)).json()["to_log"]["pending"]] == [elsewhere]
+    # someone else's call on the same lead is theirs to log
+    assert [p["id"] for p in client.get("/crm/home", headers=bearer(admin)).json()["to_log"]["pending"]] == [admins]
+
+
+def test_sold_without_the_amount_keeps_a_follow_up_until_the_sale_is_entered(client, admin):
+    from backend.crm.common import today
+    tok, _ = person(client, admin, "fieldx")
+    lead = new_lead(client, tok, "9000019905", firm="Sold Firm")
+    r = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(tok), json={"kind": "call", "outcome": "sold", "remark": "Ordered"})
+    assert r.status_code == 201
+    l = client.get(f"/crm/leads/{lead['id']}", headers=bearer(tok)).json()["lead"]
+    assert l["next_followup_on"] == (today() + timedelta(days=1)).isoformat() and l["status"] != "won"
+    sell(client, tok, admin, lead["id"], amount="1000", payment="received")
+    l = client.get(f"/crm/leads/{lead['id']}", headers=bearer(tok)).json()["lead"]
+    assert l["status"] == "won" and l["next_followup_on"] != (today() + timedelta(days=1)).isoformat()
+
+
 def test_follow_ups_due_show_on_home(client, admin):
     from backend.crm.common import today
     tok, _ = person(client, admin, "fieldl")
