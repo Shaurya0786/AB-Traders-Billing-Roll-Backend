@@ -69,6 +69,7 @@ def lead_out(lead: Lead, contacts: list, who: dict) -> dict:
         "id": str(lead.id), "firm": lead.firm, "name": primary.name if primary else None,
         "phone": primary.phone if primary else None, "phone_display": primary.phone_display if primary else None,
         "industry": lead.industry, "address": lead.address, "city": lead.city, "source": lead.source,
+        "sheet_type": lead.sheet_type, "sheet": lead.sheet,
         "product": lead.product, "quantity_value": lead.quantity_value, "price_quoted": lead.price_quoted,
         "other_products": lead.other_products, "status": lead.status, "temperature": lead.temperature,
         "lost_reason": lead.lost_reason, "lost_note": lead.lost_note, "customer_type": lead.customer_type,
@@ -198,6 +199,8 @@ async def list_leads(
     assigned_to: Optional[str] = Query(None, max_length=40),      # a person's id, or "none" (admins)
     source: Optional[str] = Query(None, max_length=100),
     industry: Optional[str] = Query(None, max_length=100),
+    sheet_type: Optional[str] = Query(None, max_length=100),
+    sheet: Optional[str] = Query(None, max_length=200),
     followup: Optional[Literal["due", "overdue", "today", "none"]] = None,
     created_from: Optional[date] = None,
     created_to: Optional[date] = None,
@@ -221,6 +224,10 @@ async def list_leads(
         base = base.where(Lead.source == source)
     if industry:
         base = base.where(Lead.industry == industry)
+    if sheet_type:
+        base = base.where(Lead.sheet_type == sheet_type)
+    if sheet:
+        base = base.where(Lead.sheet == sheet)
     t = today()
     if followup == "due":
         base = base.where(Lead.next_followup_on <= t)
@@ -446,14 +453,14 @@ async def export(current: Current = Depends(auth.admin)):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["Date", "First Name", "Firm Name", "Phone", "Other Phones", "Industry Type", "Address of Firm", "City",
-                "Source", "Requirement Product", "Quantity / Order Value", "Price Quoted (INR)", "Status", "Temperature",
+                "Source", "Sheet Type", "Sheet", "Requirement Product", "Quantity / Order Value", "Price Quoted (INR)", "Status", "Temperature",
                 "Next Follow-up", "Lost Reason", "Other Products", "Assigned To", "Last Contact"])
     for l in leads:
         c = cs.get(l.id, [])
         w.writerow([cell(x) for x in (
             l.created_at.date().isoformat(), c[0].name if c else "", l.firm or "", c[0].phone_display if c else "",
             " / ".join(x.phone_display for x in c[1:]), l.industry or "", l.address or "", l.city or "",
-            l.source or "", l.product or "", l.quantity_value or "", l.price_quoted or "", l.status,
+            l.source or "", l.sheet_type or "", l.sheet or "", l.product or "", l.quantity_value or "", l.price_quoted or "", l.status,
             l.temperature or "", l.next_followup_on.isoformat() if l.next_followup_on else "", l.lost_reason or "",
             l.other_products or "", who.get(l.assigned_to, ""), iso(l.last_contact_at) or "")])
     await audit(current.user.id, "leads_exported", "lead", None, count=len(leads))

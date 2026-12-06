@@ -172,3 +172,91 @@ def test_lead_bank_give_out_daily_and_take_back(client, admin):
     assert client.get("/crm/bank", headers=bearer(admin), params={"source": "Bank List"}).json()["matching"] == 3
     back = client.get("/crm/leads", headers=bearer(admin), params={"source": "Bank List", "assigned_to": "none"}).json()["leads"]
     assert any(e["remark"] == "Back in the lead bank: Bankb had not called in 3 days" for e in page(client, admin, back[0]["id"])["timeline"])
+
+
+def test_sheets_and_sheet_types(client, admin):
+    """Each lead remembers the list it came in on and what kind of list it is; the bank gives out by either."""
+    from test_crm_leads import sheet_csv
+    a_tok, a_id = person(client, admin, "sheeta")
+    row = lambda phone, firm: ["01/11/2026", "", firm, phone, "", "", "", "", "", "", "", "", "", "", "", ""]
+    one = {"filename": "Test Fair Nov.csv", "sheet_type": "Test Fair",
+           "content_base64": sheet_csv([row(f"90000530{i:02d}", f"Fair Firm {i}") for i in range(4)])}
+    p = client.post("/crm/import/preview", headers=bearer(admin), json=one).json()
+    assert p["sheet"] == "Test Fair Nov" and p["sheet_type"] == "Test Fair"
+    assert client.post("/crm/import/commit", headers=bearer(admin), json=one).json()["created"] == 4
+    two = {"filename": "export.csv", "sheet": "Test Portal Dec", "sheet_type": "Test Portal",
+           "content_base64": sheet_csv([row(f"90000531{i:02d}", f"Portal Firm {i}") for i in range(3)] + [row("9000053000", "Fair Firm 0")])}
+    c = client.post("/crm/import/commit", headers=bearer(admin), json=two).json()
+    assert c["created"] == 3 and c["filled"] == 1 and c["sheet"] == "Test Portal Dec"
+
+    lead = client.get("/crm/leads/lookup", params={"phone": "9000053101"}, headers=bearer(admin)).json()["match"]
+    lead = client.get(f"/crm/leads/{lead['id']}", headers=bearer(admin)).json()["lead"]
+    assert lead["sheet"] == "Test Portal Dec" and lead["sheet_type"] == "Test Portal"
+    again = client.get("/crm/leads/lookup", params={"phone": "9000053000"}, headers=bearer(admin)).json()["match"]
+    assert client.get(f"/crm/leads/{again['id']}", headers=bearer(admin)).json()["lead"]["sheet"] == "Test Fair Nov"  # keeps its first list
+    # a new type typed at import goes on the admins' list
+    types = [o["value"] for o in client.get("/crm/options", headers=bearer(admin)).json()["lists"]["sheet_type"]]
+    assert {"Test Fair", "Test Portal"} <= set(types)
+    assert client.get("/crm/leads", headers=bearer(admin), params={"sheet": "Test Portal Dec"}).json()["total"] == 3
+
+    bank = client.get("/crm/bank", headers=bearer(admin), params={"sheet_type": "Test Fair"}).json()
+    assert bank["matching"] == 4
+    assert {s["value"]: s["count"] for s in bank["by_sheet"]}.get("Test Fair Nov") == 4
+    assert "Test Portal Dec" not in {s["value"] for s in bank["by_sheet"]}       # the sheets of the picked type
+    assert {s["value"]: s["count"] for s in bank["by_sheet_type"]}.get("Test Portal") == 3   # every type stays pickable
+    r = client.post("/crm/bank/give", headers=bearer(admin), json={"people": [a_id], "each": 10, "sheet": "Test Portal Dec"})
+    assert r.json()["total"] == 3
+    mine = client.get("/crm/leads", headers=bearer(a_tok)).json()["leads"]
+    assert {l["sheet"] for l in mine} == {"Test Portal Dec"}
+
+    # every morning, only one type
+    r = client.post("/crm/bank/daily", headers=bearer(admin), json={"staff_id": a_id, "count": 5, "sheet_type": "Test Fair"})
+    assert r.json()["daily_sheet_type"] == "Test Fair"
+    client.get("/crm/home", headers=bearer(a_tok))   # 3 given today, so 2 more, both from the fair
+    mine = client.get("/crm/leads", headers=bearer(a_tok)).json()["leads"]
+    assert sorted(l["sheet_type"] for l in mine) == ["Test Fair"] * 2 + ["Test Portal"] * 3
+    people = {p["id"]: p for p in client.get("/crm/bank", headers=bearer(admin)).json()["people"]}
+    assert people[a_id]["daily_sheet_type"] == "Test Fair"
+    client.post("/crm/bank/daily", headers=bearer(admin), json={"staff_id": a_id, "count": 0})
+
+    # a list's type can be set or changed afterwards, for all its leads
+    assert client.post("/crm/bank/sheet-type", headers=bearer(a_tok), json={"sheet": "Test Fair Nov", "sheet_type": "X"}).status_code == 403
+    r = client.post("/crm/bank/sheet-type", headers=bearer(admin), json={"sheet": "Test Fair Nov", "sheet_type": "Test Expo"})
+    assert r.json()["count"] == 4
+    assert client.get("/crm/bank", headers=bearer(admin), params={"sheet_type": "Test Expo"}).json()["matching"] == 2
+
+
+def test_old_tables_get_the_sheet_columns_and_names():
+    """A database made before sheets: the columns are added and imported leads get their file's name."""
+    import asyncio
+    import pathlib
+    import tempfile
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from backend.crm.migrate import add_columns, backfill_sheets
+
+    path = pathlib.Path(tempfile.mkdtemp()) / "old.db"
+    with sqlite3.connect(path) as c:
+        c.execute("CREATE TABLE staff_users (id CHAR(32) PRIMARY KEY, name VARCHAR(100))")
+        c.execute("CREATE TABLE crm_leads (id CHAR(32) PRIMARY KEY, firm VARCHAR(200))")
+        c.execute("CREATE TABLE crm_activities (id CHAR(32) PRIMARY KEY, lead_id CHAR(32), kind VARCHAR(20), remark TEXT, created_at DATETIME)")
+        for n, remark in enumerate(["From Old List.xlsx", "From Old List.xlsx: called twice", "From notes: x.csv", "Lead added"]):
+            c.execute("INSERT INTO crm_leads VALUES (?, ?)", (f"{n:032d}", f"Old Firm {n}"))
+            c.execute("INSERT INTO crm_activities VALUES (?, ?, ?, ?, '2026-11-01')",
+                      (f"{n + 10:032d}", f"{n:032d}", "import" if n < 3 else "added", remark))
+
+    async def run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        async with engine.begin() as conn:
+            added = await add_columns(conn)
+        async with AsyncSession(engine) as s:
+            n = await backfill_sheets(s)
+        async with engine.begin() as conn:
+            again = await add_columns(conn)
+        await engine.dispose()
+        return added, n, again
+
+    added, n, again = asyncio.run(run())
+    assert ("crm_leads", "sheet") in added and ("staff_users", "daily_sheet_type") in added and not again
+    assert n == 3
+    with sqlite3.connect(path) as c:
+        assert [r[0] for r in c.execute("SELECT sheet FROM crm_leads ORDER BY id")] == ["Old List", "Old List", "notes: x", None]

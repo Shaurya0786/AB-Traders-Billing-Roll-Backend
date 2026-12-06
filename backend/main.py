@@ -11,6 +11,7 @@ from .stats import router as stats_router
 from .quotes import router as quotes_router
 from .crm import activities as crm_activities, bank as crm_bank, entries as crm_entries, importer as crm_importer, leads as crm_leads
 from .crm import options as crm_options, router_auth as crm_auth_router, sales as crm_sales
+from .crm.migrate import add_columns, backfill_sheets
 from .crm.models import CRM_TABLES
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
 
@@ -40,6 +41,7 @@ app.add_middleware(SQLAlchemyMiddleware)
 async def init_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        added = await add_columns(conn)
         if conn.dialect.name == "postgresql":
             # Supabase's public REST API can read any table without row-level security; with it on and no policies,
             # that API sees nothing. This backend logs in as the table owner, which RLS does not restrict.
@@ -47,6 +49,8 @@ async def init_tables():
                 await conn.exec_driver_sql(f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY')
     async with async_session_factory() as db:
         await crm_options.seed_defaults(db)   # the lead sheet's lists, the first time only
+        if ("crm_leads", "sheet") in added:
+            logger.info("Sheet names filled in on %s imported leads.", await backfill_sheets(db))
     logger.info("Tables created.")
 
 # Include Routers

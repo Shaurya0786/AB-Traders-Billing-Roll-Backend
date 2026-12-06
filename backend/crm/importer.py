@@ -21,10 +21,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..database import session
-from . import auth, followups, phones
+from . import auth, followups, options, phones
 from .auth import Current, audit, utcnow
 from .common import err
 from .leads import create_lead, find_by_phone
+from .migrate import sheet_name
 from .models import Activity, Contact, StaffUser
 
 router = APIRouter(prefix="/crm/import", tags=["crm"])
@@ -167,6 +168,12 @@ class ImportIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=200)
     content_base64: str = Field(..., min_length=1, max_length=MAX_BYTES * 4 // 3 + 8)
     assign_to: Optional[UUID] = None   # rows without a staff column go to this person (or stay unassigned)
+    sheet: Optional[str] = Field(None, max_length=200)        # the list's name; the file name when not given
+    sheet_type: Optional[str] = Field(None, max_length=100)   # IndiaMART, JustDial, ...: the admins' own list
+
+
+def sheet_of(body: ImportIn) -> tuple:
+    return sheet_name(body.sheet or "") or sheet_name(body.filename), (body.sheet_type or "").strip() or None
 
 
 async def plan(body: ImportIn):
@@ -247,12 +254,16 @@ def problems_rows(problems) -> set:
 @router.post("/preview")
 async def preview(body: ImportIn, current: Current = Depends(auth.admin)):
     rows, groups, problems = await plan(body)
-    return summary(rows, groups, problems)
+    sheet, sheet_type = sheet_of(body)
+    return {**summary(rows, groups, problems), "sheet": sheet, "sheet_type": sheet_type}
 
 
 @router.post("/commit")
 async def commit(body: ImportIn, current: Current = Depends(auth.admin)):
     rows, groups, problems = await plan(body)
+    sheet, sheet_type = sheet_of(body)
+    if sheet_type:
+        await options.ensure("sheet_type", sheet_type)
     now = utcnow()
     made = filled = 0
     for g in groups:
@@ -265,6 +276,8 @@ async def commit(body: ImportIn, current: Current = Depends(auth.admin)):
                     setattr(lead, k, f[k])
             if f.get("next_followup_on") and not lead.next_followup_on:
                 lead.next_followup_on = f["next_followup_on"]
+            if not lead.sheet:   # a lead already in the CRM keeps the list it first came in on
+                lead.sheet, lead.sheet_type = sheet, sheet_type
             have = set((await session.execute(select(Contact.phone).where(Contact.lead_id == lead.id))).scalars())
             for c, p in g["phones"]:
                 if c not in have and not await find_by_phone(c):
@@ -275,6 +288,7 @@ async def commit(body: ImportIn, current: Current = Depends(auth.admin)):
             fields = {k: f.get(k) for k in FILL}
             fields["status"] = f.get("status") or "new"
             fields["next_followup_on"] = f.get("next_followup_on")
+            fields["sheet"], fields["sheet_type"] = sheet, sheet_type
             if f.get("date"):
                 fields["created_at"] = datetime.combine(f["date"], time(6, 30))   # noon in India, as UTC
             first_c, first_p = g["phones"][0]
@@ -287,7 +301,8 @@ async def commit(body: ImportIn, current: Current = Depends(auth.admin)):
                              remark=(f"From {body.filename[:100]}" + (f": {remark}" if remark else "")),
                              created_at=now, done_at=now))
         await session.flush()
-    await audit(current.user.id, "leads_imported", "lead", None, file=body.filename[:100], new=made, filled=filled,
+    await audit(current.user.id, "leads_imported", "lead", None, file=body.filename[:100], sheet=sheet, sheet_type=sheet_type, new=made, filled=filled,
                 skipped=len(problems_rows(problems)))
     await session.commit()
-    return {**summary(rows, groups, problems), "done": True, "created": made, "filled": filled}
+    return {**summary(rows, groups, problems), "done": True, "created": made, "filled": filled, "sheet": sheet,
+            "sheet_type": sheet_type}

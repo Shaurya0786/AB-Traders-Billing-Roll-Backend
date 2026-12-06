@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select, update
 
 from ..database import session
-from . import auth
+from . import auth, options
 from .auth import Current, audit, utcnow
 from .common import IST, err, today
 from .leads import HOT_FIRST, note
@@ -27,12 +27,17 @@ OPEN = ("new", "interested", "followup")   # won, lost and not interested leads 
 TAKE_BACK_DAYS = 3
 
 
-def in_bank(q, source: Optional[str] = None, city: Optional[str] = None):
+def in_bank(q, source: Optional[str] = None, city: Optional[str] = None, sheet_type: Optional[str] = None,
+            sheet: Optional[str] = None):
     q = q.where(Lead.assigned_to.is_(None), Lead.status.in_(OPEN))
     if source:
         q = q.where(Lead.source == source)
     if city:
         q = q.where(func.lower(Lead.city) == city.strip().lower())
+    if sheet_type:
+        q = q.where(Lead.sheet_type == sheet_type)
+    if sheet:
+        q = q.where(Lead.sheet == sheet)
     return q
 
 
@@ -45,12 +50,12 @@ async def given_today(user_id) -> int:
         Lead.assigned_to == user_id, Lead.given_at >= day_start_utc()))).scalar_one()
 
 
-async def hand_out(user: StaffUser, n: int, by, why: str, source=None, city=None) -> int:
+async def hand_out(user: StaffUser, n: int, by, why: str, **only) -> int:
     """Give up to n bank leads to one person: hot ones first, then the newest. A lead someone else took a moment ago
     is skipped (the update only takes a lead that still has no owner)."""
     got = 0
     while got < n:
-        ids = (await session.execute(in_bank(select(Lead.id), source, city)
+        ids = (await session.execute(in_bank(select(Lead.id), **only)
                                      .order_by(HOT_FIRST, Lead.created_at.desc()).limit(n - got))).scalars().all()
         if not ids:
             break
@@ -72,7 +77,7 @@ async def morning_top_up(current: Current) -> int:
     need = u.daily_leads - await given_today(u.id)
     if need <= 0:
         return 0
-    got = await hand_out(u, need, None, " (daily leads)")
+    got = await hand_out(u, need, None, " (daily leads)", sheet_type=u.daily_sheet_type)
     if got:
         await audit(u.id, "bank_daily", "staff", u.id, count=got)
         await session.commit()
@@ -92,20 +97,27 @@ def untouched(q, days: int):
 
 @router.get("")
 async def bank(current: Current = Depends(auth.admin), source: Optional[str] = None, city: Optional[str] = None,
-               days: int = TAKE_BACK_DAYS):
+               sheet_type: Optional[str] = None, sheet: Optional[str] = None, days: int = TAKE_BACK_DAYS):
     if not 1 <= days <= 60:
         raise err(422, "Pick 1 to 60 days.", "bad_days")
-    # one trip for the bank's numbers: counts by source and city, added up here
-    groups = (await session.execute(in_bank(select(Lead.source, Lead.city, func.count())).group_by(Lead.source, Lead.city))).all()
-    want_city = city.strip().lower() if city else None
-    total = sum(n for _, _, n in groups)
-    matching = sum(n for s_, c, n in groups if (not source or s_ == source) and (not want_city or (c or "").lower() == want_city))
+    # one trip for the bank's numbers: counts by source, city, sheet type and sheet, added up here
+    cols = (Lead.source, Lead.city, Lead.sheet_type, Lead.sheet)
+    groups = (await session.execute(in_bank(select(*cols, func.count())).group_by(*cols))).all()
+    want = (source, city.strip().lower() if city else None, sheet_type, sheet)
+    total = sum(g[4] for g in groups)
 
-    def top(i):
+    def fits(g, skip=None):
+        return all(not w or i == skip or (g[i] if i != 1 else (g[i] or "").lower()) == w for i, w in enumerate(want))
+
+    matching = sum(g[4] for g in groups if fits(g))
+
+    def top(i, limit=12):
+        # each list counts what the other picks leave, so the numbers on the chips add up to what can be given
         counts: dict = {}
         for g in groups:
-            counts[g[i]] = counts.get(g[i], 0) + g[2]
-        return [{"key": k or "Not set", "value": k, "count": n} for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:12]]
+            if fits(g, skip=i):
+                counts[g[i]] = counts.get(g[i], 0) + g[4]
+        return [{"key": k or "Not set", "value": k, "count": n} for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:limit]]
 
     people = (await session.execute(select(StaffUser).where(StaffUser.active.is_(True), StaffUser.kind != "admin")
                                     .order_by(StaffUser.name))).scalars().all()
@@ -116,9 +128,11 @@ async def bank(current: Current = Depends(auth.admin), source: Optional[str] = N
             select(Lead.assigned_to, func.count().filter(Lead.given_at >= start), func.count().filter(untouched_if(days)))
             .where(Lead.given_at.is_not(None)).group_by(Lead.assigned_to))).all():
         today_n[uid], stale[uid] = g, u
-    return {"total": total, "matching": matching, "by_source": top(0), "by_city": top(1),
+    return {"total": total, "matching": matching, "by_source": top(0), "by_city": top(1), "by_sheet_type": top(2),
+            "by_sheet": top(3, 30),
             "days": days, "untouched": sum(stale.values()),
             "people": [{"id": str(u.id), "name": u.name, "kind": u.kind, "daily_leads": u.daily_leads or 0,
+                        "daily_sheet_type": u.daily_sheet_type,
                         "given_today": today_n.get(u.id, 0), "untouched": stale.get(u.id, 0)} for u in people]}
 
 
@@ -127,6 +141,8 @@ class GiveIn(BaseModel):
     each: int = Field(..., ge=1, le=500)
     source: Optional[str] = Field(None, max_length=100)
     city: Optional[str] = Field(None, max_length=100)
+    sheet_type: Optional[str] = Field(None, max_length=100)
+    sheet: Optional[str] = Field(None, max_length=200)
 
 
 async def active_staff(ids) -> list:
@@ -144,13 +160,14 @@ async def give(body: GiveIn, current: Current = Depends(auth.admin)):
     for _ in range(body.each):
         moved = 0
         for u in users:
-            n = await hand_out(u, 1, current.user.id, "", body.source, body.city)
+            n = await hand_out(u, 1, current.user.id, "", source=body.source, city=body.city,
+                               sheet_type=body.sheet_type, sheet=body.sheet)
             got[u.id] += n
             moved += n
         if not moved:
             break
     await audit(current.user.id, "bank_given", "lead", None, each=body.each, source=body.source, city=body.city,
-                given={str(k): v for k, v in got.items()})
+                sheet_type=body.sheet_type, sheet=body.sheet, given={str(k): v for k, v in got.items()})
     await session.commit()
     return {"given": [{"id": str(u.id), "name": u.name, "count": got[u.id]} for u in users],
             "total": sum(got.values())}
@@ -159,16 +176,36 @@ async def give(body: GiveIn, current: Current = Depends(auth.admin)):
 class DailyIn(BaseModel):
     staff_id: UUID
     count: int = Field(..., ge=0, le=200)
+    sheet_type: Optional[str] = Field(None, max_length=100)   # only leads of this type; none: any
 
 
 @router.post("/daily")
 async def set_daily(body: DailyIn, current: Current = Depends(auth.admin)):
     (u,) = await active_staff([body.staff_id])
     u.daily_leads = body.count or None
+    u.daily_sheet_type = (body.sheet_type or "").strip() or None
     u.updated_at = utcnow()
-    await audit(current.user.id, "bank_daily_set", "staff", u.id, count=body.count)
+    await audit(current.user.id, "bank_daily_set", "staff", u.id, count=body.count, sheet_type=u.daily_sheet_type)
     await session.commit()
-    return {"id": str(u.id), "daily_leads": body.count}
+    return {"id": str(u.id), "daily_leads": body.count, "daily_sheet_type": u.daily_sheet_type}
+
+
+class SheetTypeIn(BaseModel):
+    sheet: str = Field(..., min_length=1, max_length=200)
+    sheet_type: Optional[str] = Field(None, max_length=100)   # none: clear it
+
+
+@router.post("/sheet-type")
+async def set_sheet_type(body: SheetTypeIn, current: Current = Depends(auth.admin)):
+    """Say what kind of list a sheet is, for every lead that came in on it (for lists brought in before sheets had
+    a type, or to correct one)."""
+    kind = (body.sheet_type or "").strip() or None
+    if kind:
+        await options.ensure("sheet_type", kind)
+    res = await session.execute(update(Lead).where(Lead.sheet == body.sheet).values(sheet_type=kind))
+    await audit(current.user.id, "sheet_type_set", "lead", None, sheet=body.sheet, sheet_type=kind, count=res.rowcount)
+    await session.commit()
+    return {"sheet": body.sheet, "sheet_type": kind, "count": res.rowcount}
 
 
 class BackIn(BaseModel):
