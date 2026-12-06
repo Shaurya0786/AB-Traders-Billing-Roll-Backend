@@ -249,6 +249,7 @@ async def list_leads(
             HOT_FIRST,
             Lead.next_followup_on.is_(None), Lead.next_followup_on,
             Lead.updated_at.desc(),
+            Lead.id,   # leads brought in together share a time: a fixed order keeps each on exactly one page
         ).offset((page - 1) * per_page).limit(per_page)
     )).scalars().all()
     cs, who = await contacts_of([r.id for r in rows]), await names()
