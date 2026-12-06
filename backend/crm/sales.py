@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from ..database import session
 from ..quotes.schemas import QuoteRequest
@@ -346,11 +346,12 @@ def month_range(month0: date):
 COUNTED = ("call", "visit", "whatsapp", "meeting")
 
 
-async def team_month(month0: date, t: date) -> dict:
+async def team_month(month0: date, t: date, staff: list, all_sales: list) -> dict:
     """What each person did in a month (Indian dates): calls, visits, WhatsApps and meetings logged, leads added and
-    sales approved in that month; and, as of now, sales waiting for approval and follow-ups late. With a total."""
+    sales approved in that month; and, as of now, sales waiting for approval and follow-ups late. With a total.
+    staff: every staff row; all_sales: approved sales of the month and every pending one (the caller loads them)."""
     d0, d1, since, until = month_range(month0)
-    people = (await session.execute(select(StaffUser).where(StaffUser.active.is_(True)).order_by(StaffUser.name))).scalars().all()
+    people = sorted((u for u in staff if u.active), key=lambda u: u.name)
     blank = lambda: {"call": 0, "visit": 0, "whatsapp": 0, "meeting": 0, "leads_added": 0, "sales_amount": Decimal("0"),
                      "sales_count": 0, "waiting": 0, "late_followups": 0}
     rows = {u.id: {"id": str(u.id), "name": u.name, "kind": u.kind, **blank()} for u in people}
@@ -364,14 +365,14 @@ async def team_month(month0: date, t: date) -> dict:
                                          .group_by(Lead.created_by))).all():
         if uid in rows:
             rows[uid]["leads_added"] = n
-    for s in (await session.execute(select(Sale).where(Sale.sale_on >= d0, Sale.sale_on < d1, Sale.approval == "approved"))).scalars():
-        if s.closed_by in rows:
+    for s in all_sales:
+        if s.closed_by not in rows:
+            continue
+        if s.approval == "approved" and d0 <= s.sale_on < d1:
             rows[s.closed_by]["sales_amount"] += s.amount
             rows[s.closed_by]["sales_count"] += 1
-    for uid, n in (await session.execute(select(Sale.closed_by, func.count()).where(Sale.approval == "pending")
-                                         .group_by(Sale.closed_by))).all():
-        if uid in rows:
-            rows[uid]["waiting"] = n
+        elif s.approval == "pending":
+            rows[s.closed_by]["waiting"] += 1
     for uid, n in (await session.execute(select(Lead.assigned_to, func.count()).where(
             Lead.next_followup_on < t, Lead.status.not_in(("lost", "not_interested"))).group_by(Lead.assigned_to))).all():
         if uid in rows:
@@ -400,8 +401,15 @@ async def reports(current: Current = Depends(auth.admin), months: int = Query(6,
     start = t.replace(day=1)
     for _ in range(months - 1):
         start = (start - timedelta(days=1)).replace(day=1)
-    who = await names()
-    sales = (await session.execute(select(Sale).where(Sale.sale_on >= start, Sale.approval == "approved"))).scalars().all()
+    staff = (await session.execute(select(StaffUser))).scalars().all()
+    who = {u.id: u.name for u in staff}
+    month0 = month_of(month, t)
+    d0, d1, _, _ = month_range(month0)
+    # one trip for every sale the page needs: approved ones in the range or the chosen month, unpaid ones, pending ones
+    loaded = (await session.execute(select(Sale).where(or_(
+        and_(Sale.approval == "approved", or_(Sale.sale_on >= min(start, d0), Sale.payment_status != "received")),
+        Sale.approval == "pending")))).scalars().all()
+    sales = [s for s in loaded if s.approval == "approved" and s.sale_on >= start]
 
     def add(d: dict, key, amount):
         e = d.setdefault(key, {"amount": Decimal("0"), "count": 0})
@@ -413,19 +421,19 @@ async def reports(current: Current = Depends(auth.admin), months: int = Query(6,
         add(by_person, who.get(s.closed_by, "—"), s.amount)
         add(by_source, s.source or "Not set", s.amount)
         add(by_month, s.sale_on.strftime("%Y-%m"), s.amount)
-    lost = {}
-    for reason, in (await session.execute(select(Lead.lost_reason).where(Lead.status == "lost"))).all():
-        lost[reason or "Not set"] = lost.get(reason or "Not set", 0) + 1
-    statuses = {}
-    for st, in (await session.execute(select(Lead.status))).all():
-        statuses[st] = statuses.get(st, 0) + 1
-    owed = (await session.execute(select(Sale.amount, Sale.received).where(Sale.payment_status != "received", Sale.approval == "approved"))).all()
+    lost, statuses = {}, {}
+    for st, reason, n in (await session.execute(select(Lead.status, Lead.lost_reason, func.count())
+                                                .group_by(Lead.status, Lead.lost_reason))).all():
+        statuses[st] = statuses.get(st, 0) + n
+        if st == "lost":
+            lost[reason or "Not set"] = lost.get(reason or "Not set", 0) + n
+    owed = [(s.amount, s.received) for s in loaded if s.approval == "approved" and s.payment_status != "received"]
 
     def rows(d: dict, sort_key=None):
         items = sorted(d.items(), key=sort_key or (lambda kv: -kv[1]["amount"]))
         return [{"key": k, "amount": money_text(v["amount"]), "count": v["count"]} for k, v in items]
 
-    team = await team_month(month_of(month, t), t)
+    team = await team_month(month0, t, staff, loaded)
     return {"from": start.isoformat(), "to": t.isoformat(), "team": team,
             "sales_total": money_text(sum((s.amount for s in sales), Decimal("0"))), "sales_count": len(sales),
             "by_person": rows(by_person), "by_source": rows(by_source), "by_month": rows(by_month, lambda kv: kv[0]),

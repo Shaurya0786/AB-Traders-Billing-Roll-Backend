@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 
 from ..database import session
 from . import auth
@@ -79,11 +79,15 @@ async def morning_top_up(current: Current) -> int:
     return got
 
 
-def untouched(q, days: int):
+def untouched_if(days: int):
     """Given out more than `days` ago and nothing logged since (still new, no contact after it was given)."""
     cutoff = utcnow() - timedelta(days=days)
-    return q.where(Lead.given_at.is_not(None), Lead.given_at < cutoff, Lead.assigned_to.is_not(None),
-                   Lead.status == "new", or_(Lead.last_contact_at.is_(None), Lead.last_contact_at < Lead.given_at))
+    return and_(Lead.given_at.is_not(None), Lead.given_at < cutoff, Lead.assigned_to.is_not(None),
+                Lead.status == "new", or_(Lead.last_contact_at.is_(None), Lead.last_contact_at < Lead.given_at))
+
+
+def untouched(q, days: int):
+    return q.where(untouched_if(days))
 
 
 @router.get("")
@@ -91,21 +95,28 @@ async def bank(current: Current = Depends(auth.admin), source: Optional[str] = N
                days: int = TAKE_BACK_DAYS):
     if not 1 <= days <= 60:
         raise err(422, "Pick 1 to 60 days.", "bad_days")
-    total = (await session.execute(select(func.count()).select_from(in_bank(select(Lead.id)).subquery()))).scalar_one()
-    matching = (await session.execute(select(func.count()).select_from(in_bank(select(Lead.id), source, city).subquery()))).scalar_one()
+    # one trip for the bank's numbers: counts by source and city, added up here
+    groups = (await session.execute(in_bank(select(Lead.source, Lead.city, func.count())).group_by(Lead.source, Lead.city))).all()
+    want_city = city.strip().lower() if city else None
+    total = sum(n for _, _, n in groups)
+    matching = sum(n for s_, c, n in groups if (not source or s_ == source) and (not want_city or (c or "").lower() == want_city))
 
-    async def top(col):
-        rows = await session.execute(in_bank(select(col, func.count())).group_by(col).order_by(func.count().desc()).limit(12))
-        return [{"key": k or "Not set", "value": k, "count": n} for k, n in rows.all()]
+    def top(i):
+        counts: dict = {}
+        for g in groups:
+            counts[g[i]] = counts.get(g[i], 0) + g[2]
+        return [{"key": k or "Not set", "value": k, "count": n} for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:12]]
 
     people = (await session.execute(select(StaffUser).where(StaffUser.active.is_(True), StaffUser.kind != "admin")
                                     .order_by(StaffUser.name))).scalars().all()
+    # and one for each person's given-today and untouched counts
     start = day_start_utc()
-    today_n = dict((await session.execute(select(Lead.assigned_to, func.count()).where(Lead.given_at >= start)
-                                          .group_by(Lead.assigned_to))).all())
-    stale = dict((await session.execute(untouched(select(Lead.assigned_to, func.count()), days)
-                                        .group_by(Lead.assigned_to))).all())
-    return {"total": total, "matching": matching, "by_source": await top(Lead.source), "by_city": await top(Lead.city),
+    today_n, stale = {}, {}
+    for uid, g, u in (await session.execute(
+            select(Lead.assigned_to, func.count().filter(Lead.given_at >= start), func.count().filter(untouched_if(days)))
+            .where(Lead.given_at.is_not(None)).group_by(Lead.assigned_to))).all():
+        today_n[uid], stale[uid] = g, u
+    return {"total": total, "matching": matching, "by_source": top(0), "by_city": top(1),
             "days": days, "untouched": sum(stale.values()),
             "people": [{"id": str(u.id), "name": u.name, "kind": u.kind, "daily_leads": u.daily_leads or 0,
                         "given_today": today_n.get(u.id, 0), "untouched": stale.get(u.id, 0)} for u in people]}
