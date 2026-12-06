@@ -32,7 +32,9 @@ RULES = {
     "call_back": (1, "warm", "followup"),
     "no_answer": (1, None, None),
     "not_interested": (None, "cold", "not_interested"),
-    "sold": (None, "hot", None),   # the sale itself is logged with its amount (sales.py), which marks it won
+    # the sale itself is entered with its amount (sales.py), which marks it won and sets the after-sale follow-up;
+    # until then, follow up tomorrow, so a sale whose amount was never entered is not forgotten
+    "sold": (1, "hot", None),
     # talking to a customer: all is well (check again in a month), or a complaint to sort out (tomorrow)
     "all_good": (30, None, None),
     "complaint": (1, None, None),
@@ -154,13 +156,24 @@ async def finish_activity(activity_id: UUID, body: ActivityDone, current: Curren
         raise err(409, "This is already logged.", "done")
     lead = await get_lead(a.lead_id, current)
     a.remark = need_remark(a.kind, body.remark or a.remark)
-    a.outcome, a.state, a.done_at = body.outcome, "done", utcnow()
+    # the same person's other contacts with this lead still waiting (say a visit, then a WhatsApp and a call):
+    # one result is logged for all of them, so nobody logs the same talk three times
+    others = (await session.execute(select(Activity).where(
+        Activity.lead_id == a.lead_id, Activity.user_id == a.user_id, Activity.state == "pending", Activity.id != a.id,
+    ))).scalars().all()
+    now = utcnow()
+    for x in [a, *others]:
+        x.outcome, x.state, x.done_at = body.outcome, "done", now
+        if x is not a:
+            x.remark = a.remark
     apply_outcome(lead, body.outcome, current.user.id, parse_followup(body.followup_on), body.temperature)
     await followups.track(lead, current.user.id, contact=True)
-    await audit(current.user.id, "activity_logged", "lead", lead.id, kind=a.kind, outcome=a.outcome, state="done")
+    for x in [a, *others]:
+        await audit(current.user.id, "activity_logged", "lead", lead.id, kind=x.kind, outcome=x.outcome, state="done")
     await session.commit()
     who = await names()
-    return {"activity": activity_out(a, who), "lead": lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), who)}
+    return {"activity": activity_out(a, who), "also": [activity_out(x, who) for x in others],
+            "lead": lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), who)}
 
 
 @router.delete("/activities/{activity_id}")
