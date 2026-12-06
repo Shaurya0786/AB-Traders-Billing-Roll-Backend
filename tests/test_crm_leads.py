@@ -217,6 +217,32 @@ def test_a_visit_whatsapp_and_call_on_one_lead_are_logged_with_one_result(client
     assert [p["id"] for p in client.get("/crm/home", headers=bearer(admin)).json()["to_log"]["pending"]] == [admins]
 
 
+def test_entries_started_by_mistake_can_be_removed(client, admin):
+    tok, _ = person(client, admin, "fieldz")
+    other, _ = person(client, admin, "fieldy")
+    lead = new_lead(client, tok, "9000019906", firm="Mistake Firm")
+    start = lambda k: client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(tok), json={"kind": k, "pending": True}).json()["activity"]["id"]
+    ids = [start("visit"), start("call")]
+    page = lambda: client.get(f"/crm/leads/{lead['id']}", headers=bearer(tok)).json()
+    assert page()["lead"]["last_contact_at"]                          # the visit counted as contact when it started
+    assert client.delete(f"/crm/activities/{ids[0]}", headers=bearer(other)).status_code == 404   # not theirs
+    for i in ids:
+        assert client.delete(f"/crm/activities/{i}", headers=bearer(tok)).status_code == 200
+    p = page()
+    assert not [t for t in p["timeline"] if t["id"] in ids] and p["lead"]["last_contact_at"] is None   # as if never started
+    assert not [x for x in client.get("/crm/home", headers=bearer(tok)).json()["to_log"]["pending"] if x["lead"]["id"] == lead["id"]]
+    # a logged entry stays
+    done = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(tok),
+                       json={"kind": "call", "outcome": "interested", "remark": "Spoke"}).json()["activity"]["id"]
+    assert client.delete(f"/crm/activities/{done}", headers=bearer(tok)).status_code == 409
+    # a visit removed after a real contact goes back to that contact
+    before = page()["lead"]["last_contact_at"]
+    v = start("visit")
+    assert page()["lead"]["last_contact_at"] != before
+    client.delete(f"/crm/activities/{v}", headers=bearer(tok))
+    assert page()["lead"]["last_contact_at"][:19] == before[:19]   # the call it was logged with
+
+
 def test_sold_without_the_amount_keeps_a_follow_up_until_the_sale_is_entered(client, admin):
     from backend.crm.common import today
     tok, _ = person(client, admin, "fieldx")
