@@ -184,6 +184,17 @@ async def drop_pending(activity_id: UUID, current: Current = Depends(auth.staff)
         raise err(404, "Nothing to remove here.", "not_found")
     if a.state != "pending":
         raise err(409, "A logged entry stays on the timeline.", "done")
+    lead = await session.get(Lead, a.lead_id)
+    if a.kind == "visit" and lead and lead.last_contact_at == a.created_at:
+        # the visit marked the lead contacted when it started: go back to the contact before it
+        prev = (await session.execute(
+            select(Activity.done_at, Activity.created_at, Activity.state, Activity.user_id)
+            .where(Activity.lead_id == lead.id, Activity.id != a.id, Activity.kind.in_(LOGGED_KINDS),
+                   or_(Activity.state == "done", Activity.kind == "visit")))).all()
+        last = max(((r.done_at if r.state == "done" else r.created_at, r.user_id) for r in prev),
+                   key=lambda x: x[0] or a.created_at.min, default=(None, None))
+        lead.last_contact_at, lead.last_contact_by = last
+    await audit(current.user.id, "activity_removed", "lead", a.lead_id, kind=a.kind)
     await session.delete(a)
     await session.commit()
     return {"ok": True}
