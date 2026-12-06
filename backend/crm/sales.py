@@ -205,6 +205,12 @@ async def withdraw(sale_id: UUID, current: Current = Depends(auth.staff)):
     return {"ok": True}
 
 
+def customer(l: Lead, cs: dict) -> dict:
+    """Who bought: the firm, and the first contact's name and phone (a sale with no firm still names someone)."""
+    c = cs.get(l.id, [])
+    return {"firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None}
+
+
 @router.get("/sales/requests")
 async def requests(current: Current = Depends(auth.staff)):
     """Admins: every request waiting. Staff: their own waiting, and those decided in the last 30 days."""
@@ -217,7 +223,8 @@ async def requests(current: Current = Depends(auth.staff)):
         q = q.where((Sale.approval == "pending") | ((Sale.approval != "pending") & (Sale.decided_at >= since)))
     rows = (await session.execute(q.order_by(Sale.created_at))).all()
     who = await names()
-    return {"sales": [{**sale_out(s, who), "firm": l.firm} for s, l in rows]}
+    cs = await contacts_of(list({l.id for _, l in rows}))
+    return {"sales": [{**sale_out(s, who), **customer(l, cs)} for s, l in rows]}
 
 
 class PaymentIn(BaseModel):
@@ -271,9 +278,10 @@ async def list_sales(current: Current = Depends(auth.staff), month: Optional[str
     q = scoped(select(Sale, Lead).join(Lead, Lead.id == Sale.lead_id), current).where(Sale.sale_on >= start, Sale.sale_on < end, Sale.approval == "approved")
     rows = (await session.execute(q.order_by(Sale.sale_on.desc(), Sale.created_at.desc()))).all()
     who = await names()
+    cs = await contacts_of(list({l.id for _, l in rows}))
     total = sum((s.amount for s, _ in rows), Decimal("0"))
     return {"month": start.strftime("%Y-%m"), "amount": money_text(total), "count": len(rows),
-            "sales": [{**sale_out(s, who), "firm": l.firm} for s, l in rows]}
+            "sales": [{**sale_out(s, who), **customer(l, cs)} for s, l in rows]}
 
 
 @router.get("/payments/pending")
@@ -290,9 +298,7 @@ async def pending(current: Current = Depends(auth.staff)):
         key = "0_30" if age <= 30 else "31_60" if age <= 60 else "60_plus"
         bal = s.amount - s.received
         buckets[key] += bal
-        c = cs.get(l.id, [])
-        out.append({**sale_out(s, who), "firm": l.firm, "name": c[0].name if c else None,
-                    "phone": c[0].phone if c else None, "age_days": age, "bucket": key,
+        out.append({**sale_out(s, who), **customer(l, cs), "age_days": age, "bucket": key,
                     "overdue": bool(s.due_on and s.due_on < t)})
     return {"total": money_text(sum(buckets.values(), Decimal("0"))),
             "buckets": {k: money_text(v) for k, v in buckets.items()}, "sales": out}

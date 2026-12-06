@@ -237,6 +237,27 @@ def test_sale_payment_and_pending(client, admin):
     assert client.get("/crm/sales", headers=bearer(tok)).json()["count"] == 1
 
 
+def test_a_sale_with_no_firm_still_names_the_buyer(client, admin):
+    lead = new_lead(client, admin, "9000019901", name="Made Up Buyer")
+    r = client.post(f"/crm/leads/{lead['id']}/sales", headers=bearer(admin), json={"amount": "1000", "payment": "pending"})
+    assert r.status_code == 201
+    row = next(s for s in client.get("/crm/sales", headers=bearer(admin)).json()["sales"] if s["lead_id"] == lead["id"])
+    assert row["firm"] is None and row["name"] == "Made Up Buyer" and row["phone"] == "9000019901"
+
+
+def test_a_customer_call_is_logged_as_all_good_or_a_complaint(client, admin):
+    from backend.crm.common import today
+    lead = new_lead(client, admin, "9000019902", name="Made Up Customer")
+    assert client.post(f"/crm/leads/{lead['id']}/sales", headers=bearer(admin), json={"amount": "1000", "payment": "received"}).status_code == 201
+    r = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(admin), json={"kind": "call", "outcome": "all_good", "remark": "Rolls fine"})
+    assert r.status_code == 201, r.text
+    page = client.get(f"/crm/leads/{lead['id']}", headers=bearer(admin)).json()["lead"]
+    assert page["status"] == "won" and page["next_followup_on"] == (today() + timedelta(days=30)).isoformat()
+    r = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(admin), json={"kind": "call", "outcome": "complaint", "remark": "Roll too short"})
+    page = client.get(f"/crm/leads/{lead['id']}", headers=bearer(admin)).json()["lead"]
+    assert page["status"] == "won" and page["next_followup_on"] == (today() + timedelta(days=1)).isoformat()
+
+
 def test_a_staff_sale_counts_only_once_an_admin_approves_it(client, admin):
     tok, _ = person(client, admin, "fieldy")
     lead = new_lead(client, tok, "9000010030", firm="Approval Firm")
