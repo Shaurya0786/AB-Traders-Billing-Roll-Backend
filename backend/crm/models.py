@@ -242,7 +242,20 @@ class Option(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
+class CustomerSession(Base):
+    """A customer's login on the website price page (/quote), by mobile number. Only a SHA-256 of the session code
+    is kept. Not proven by an OTP yet, so it opens retail prices and nothing about the lead."""
+    __tablename__ = "customer_sessions"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    lead_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("crm_leads.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+
 # tables that hold CRM data; Postgres gets row-level security switched on for each (main.py), so Supabase's
 # public REST API cannot read them. The backend's own database login is not affected.
 CRM_TABLES = [m.__tablename__ for m in (StaffUser, StaffSession, LoginAttempt, AuditLog, Lead, Contact, Activity, Quote,
-                                         Sale, Payment, Followup, Option)]
+                                         Sale, Payment, Followup, Option, CustomerSession)]

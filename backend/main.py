@@ -9,7 +9,7 @@ from .products import router as products_router
 from .inquiries import router as inquiries_router
 from .stats import router as stats_router
 from .quotes import router as quotes_router
-from .crm import activities as crm_activities, bank as crm_bank, entries as crm_entries, importer as crm_importer, leads as crm_leads
+from .crm import activities as crm_activities, bank as crm_bank, customers as crm_customers, entries as crm_entries, importer as crm_importer, leads as crm_leads
 from .crm import options as crm_options, router_auth as crm_auth_router, sales as crm_sales
 from .crm.models import CRM_TABLES
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
@@ -62,6 +62,7 @@ app.include_router(crm_sales.router)
 app.include_router(crm_importer.router)
 app.include_router(crm_entries.router)
 app.include_router(crm_bank.router)
+app.include_router(crm_customers.router)
 
 @app.get("/health")
 async def health_check():
