@@ -263,7 +263,7 @@ async def home(current: Current = Depends(auth.staff)):
         return {"id": str(l.id), "firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None,
                 "phone_display": c[0].phone_display if c else None, "status": l.status, "temperature": l.temperature,
                 "next_followup_on": l.next_followup_on.isoformat() if l.next_followup_on else None,
-                "assigned_name": who.get(l.assigned_to), **extra}
+                "assigned_name": who.get(l.assigned_to), "product": l.product, "city": l.city, **extra}
 
     return {
         "today": t.isoformat(),

@@ -179,9 +179,11 @@ def test_outcomes_set_the_follow_up_and_temperature(client, admin):
 
 def test_a_visit_is_started_then_logged_and_shows_in_to_log(client, admin):
     tok, _ = person(client, admin, "fieldk")
-    lead = new_lead(client, tok, "9000010010", firm="Visit Firm")
+    lead = new_lead(client, tok, "9000010010", firm="Visit Firm", product="Thermal roll", city="Test Town")
     home = client.get("/crm/home", headers=bearer(tok)).json()
     assert lead["id"] in [l["id"] for l in home["to_log"]["new_leads"]]   # a new lead with nothing logged
+    shown = next(l for l in home["to_log"]["new_leads"] if l["id"] == lead["id"])
+    assert shown["product"] == "Thermal roll" and shown["city"] == "Test Town"   # home says what they want and where
     r = client.post(f"/crm/leads/{lead['id']}/activities", headers=bearer(tok),
                     json={"kind": "visit", "pending": True, "lat": 30.9, "lng": 75.85, "accuracy_m": 20})
     assert r.status_code == 201 and r.json()["activity"]["state"] == "pending" and r.json()["activity"]["has_location"]
