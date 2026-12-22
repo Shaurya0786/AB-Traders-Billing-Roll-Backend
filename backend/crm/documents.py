@@ -26,7 +26,7 @@ from ..quotes.schemas import QuoteRequest
 from ..quotes.service import QuoteService, inr, money, plain
 from . import auth, followups
 from .auth import Current, audit, utcnow
-from .common import err, money_text, parse_money, today
+from .common import STATES, clean_gstin, err, money_text, parse_money, today
 from .leads import contacts_of, document_out, get_lead, names, note
 from .models import Document, Lead, Quote
 from .options import HSN_OF
@@ -40,29 +40,6 @@ PREFIX = {"quotation": "QT", "proforma": "PI"}
 PRODUCT = {"thermal": "Thermal paper rolls", "labels": "Labels", "ribbon": "Wax ribbon", "butter": "Butter paper",
            "computer": "Computer paper"}
 FOLLOW_DAYS = 3   # a lead sent a document with no follow-up date gets one this many days on
-
-# GST state codes: the first two digits of a GSTIN
-STATES = {
-    "01": "Jammu and Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh", "05": "Uttarakhand",
-    "06": "Haryana", "07": "Delhi", "08": "Rajasthan", "09": "Uttar Pradesh", "10": "Bihar", "11": "Sikkim",
-    "12": "Arunachal Pradesh", "13": "Nagaland", "14": "Manipur", "15": "Mizoram", "16": "Tripura", "17": "Meghalaya",
-    "18": "Assam", "19": "West Bengal", "20": "Jharkhand", "21": "Odisha", "22": "Chhattisgarh", "23": "Madhya Pradesh",
-    "24": "Gujarat", "26": "Dadra and Nagar Haveli and Daman and Diu", "27": "Maharashtra", "29": "Karnataka", "30": "Goa",
-    "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu", "34": "Puducherry", "35": "Andaman and Nicobar Islands",
-    "36": "Telangana", "37": "Andhra Pradesh", "38": "Ladakh",
-}
-
-
-def good_gstin(g: str) -> bool:
-    """15 characters in the GST pattern, with the right last (check) character: a mistyped one is caught."""
-    if not re.fullmatch(r"\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]", g) or g[:2] not in STATES:
-        return False
-    chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    total = 0
-    for i, ch in enumerate(g[:14]):
-        n = chars.index(ch) * (1 + i % 2)
-        total += n // 36 + n % 36
-    return chars[-total % 36] == g[14]
 
 
 # ---------- the firm's details (admins) ----------
@@ -275,10 +252,8 @@ async def make_document(lead_id: UUID, body: DocumentIn, current: Current = Depe
 async def _make(lead_id: UUID, body: DocumentIn, current: Current) -> dict:
     lead = await get_lead(lead_id, current)
     b = body.buyer
-    b.gstin = b.gstin.upper().replace(" ", "")
+    b.gstin = clean_gstin(b.gstin) or ""
     if b.gstin:
-        if not good_gstin(b.gstin):
-            raise err(422, "Check the customer's GSTIN: it is not a valid number. Leave it empty if you do not have it.", "bad_gstin")
         b.state = b.gstin[:2]
     if b.state and b.state not in STATES:
         raise err(422, "Pick the customer's state from the list.", "bad_state")
