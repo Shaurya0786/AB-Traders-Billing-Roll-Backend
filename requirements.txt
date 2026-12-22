@@ -10,3 +10,4 @@ email-validator
 greenlet
 python-dotenv
 openpyxl
+fpdf2

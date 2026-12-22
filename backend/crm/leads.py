@@ -5,6 +5,7 @@ Who sees what: staff see the leads assigned to them; admins see every lead. Look
 is already a lead, whose it is and when it was last contacted (so nobody calls it twice), but not its details."""
 import csv
 import io
+import json
 from datetime import date
 from typing import Literal, Optional
 from uuid import UUID
@@ -19,7 +20,8 @@ from ..database import session
 from . import auth, followups, phones
 from .auth import Current, audit, utcnow
 from .common import cell, err, iso, money_text, today
-from .models import STATUSES, TEMPERATURES, Activity, Contact, Followup, Lead, Payment, Quote, Sale, StaffUser
+from .options import HSN_OF
+from .models import STATUSES, TEMPERATURES, Activity, Contact, Document, Followup, Lead, Payment, Quote, Sale, StaffUser
 
 router = APIRouter(prefix="/crm/leads", tags=["crm"])
 
@@ -59,6 +61,19 @@ async def contacts_of(lead_ids) -> dict:
     return out
 
 
+async def last_remarks(lead_ids) -> dict:
+    """What was said last with each lead (a call, visit, WhatsApp, meeting, note or website enquiry), and when."""
+    if not lead_ids:
+        return {}
+    at = func.coalesce(Activity.done_at, Activity.created_at)
+    rank = func.row_number().over(partition_by=Activity.lead_id, order_by=(at.desc(), Activity.id)).label("n")
+    sub = select(Activity.lead_id, Activity.remark, at.label("at"), rank).where(
+        Activity.lead_id.in_(lead_ids), Activity.state == "done", Activity.remark.is_not(None), Activity.remark != "",
+        Activity.kind.in_(("call", "visit", "whatsapp", "meeting", "note", "enquiry"))).subquery()
+    rows = (await session.execute(select(sub.c.lead_id, sub.c.remark, sub.c.at).where(sub.c.n == 1))).all()
+    return {r.lead_id: {"text": r.remark[:200], "at": iso(r.at)} for r in rows}
+
+
 def contact_out(c: Contact) -> dict:
     return {"id": str(c.id), "name": c.name, "phone": c.phone, "phone_display": c.phone_display, "is_primary": c.is_primary}
 
@@ -78,6 +93,7 @@ def lead_out(lead: Lead, contacts: list, who: dict) -> dict:
         "next_followup_on": lead.next_followup_on.isoformat() if lead.next_followup_on else None,
         "last_contact_at": iso(lead.last_contact_at), "last_contact_name": who.get(lead.last_contact_by),
         "last_contact_by": str(lead.last_contact_by) if lead.last_contact_by else None,
+        "no_answer_count": lead.no_answer_count or 0,
         "created_at": iso(lead.created_at), "updated_at": iso(lead.updated_at),
         "contacts": [contact_out(c) for c in contacts],
     }
@@ -253,15 +269,16 @@ async def list_leads(
     total = (await session.execute(select(func.count()).select_from(base.subquery()))).scalar_one()
     rows = (await session.execute(
         base.order_by(
+            Lead.next_followup_on.is_(None), Lead.next_followup_on,   # the soonest follow-up first, hot before the rest
             HOT_FIRST,
-            Lead.next_followup_on.is_(None), Lead.next_followup_on,
             Lead.updated_at.desc(),
             Lead.id,   # leads brought in together share a time: a fixed order keeps each on exactly one page
         ).offset((page - 1) * per_page).limit(per_page)
     )).scalars().all()
-    cs, who = await contacts_of([r.id for r in rows]), await names()
+    ids = [r.id for r in rows]
+    cs, who, said = await contacts_of(ids), await names(), await last_remarks(ids)
     return {"total": total, "page": page, "per_page": per_page,
-            "leads": [lead_out(r, cs.get(r.id, []), who) for r in rows]}
+            "leads": [{**lead_out(r, cs.get(r.id, []), who), "last_remark": said.get(r.id)} for r in rows]}
 
 
 # ---------- one lead ----------
@@ -280,6 +297,7 @@ async def lead_page(lead_id: UUID, current: Current = Depends(auth.staff)):
                                   .order_by(Payment.received_on))).scalars().all() if sales else []
     fus = (await session.execute(select(Followup).where(Followup.lead_id == lead.id)
                                  .order_by(Followup.due_on.desc(), Followup.set_on.desc()).limit(200))).scalars().all()
+    docs = (await session.execute(select(Document).where(Document.lead_id == lead.id).order_by(Document.created_at.desc()).limit(100))).scalars().all()
     by_sale: dict = {}
     for p in pays:
         by_sale.setdefault(p.sale_id, []).append({"amount": money_text(p.amount), "received_on": p.received_on.isoformat()})
@@ -290,10 +308,21 @@ async def lead_page(lead_id: UUID, current: Current = Depends(auth.staff)):
                       "at": iso(a.created_at), "done_at": iso(a.done_at), "has_location": a.lat is not None, "ref_id": a.ref_id} for a in acts],
         "quotes": [{"id": str(qq.id), "title": qq.title, "tier": qq.tier, "unit_price": qq.unit_price, "quantity": qq.quantity,
                     "amount": money_text(qq.amount), "freight": money_text(qq.freight), "by": who.get(qq.user_id),
-                    "at": iso(qq.created_at)} for qq in quotes],
+                    "at": iso(qq.created_at), "hsn": HSN_OF.get(json.loads(qq.request).get("product"), "")} for qq in quotes],
+        "documents": [document_out(d, who) for d in docs],
         "sales": [sale_out(s, who, by_sale.get(s.id, [])) for s in sales],
         "followups": [followups.out(f, who) for f in fus],
     }
+
+
+def document_out(d: Document, who: dict) -> dict:
+    """A quotation or proforma on the lead's page, with the quotes it was made from (to make the next one from it)."""
+    x = json.loads(d.data)
+    return {"id": str(d.id), "kind": d.kind, "number": d.number, "total": money_text(d.total), "by": who.get(d.user_id),
+            "by_id": str(d.user_id) if d.user_id else None, "at": iso(d.created_at), "freight": x["freight"], "state": x["buyer"].get("state"),
+            "approval": d.approval, "decided_by": who.get(d.decided_by), "reject_reason": d.reject_reason,
+            "lines": [{"quote_id": l.get("quote_id"), "title": l["title"], "detail": l["detail"], "rate": l["rate"], "unit": l["unit"],
+                       "quantity": l["quantity"], "hsn": l["hsn"], "about": " · ".join(v for _, v in l["specs"])} for l in x["lines"]]}
 
 
 def sale_out(s: Sale, who: dict, payments: Optional[list] = None) -> dict:
@@ -418,7 +447,7 @@ async def merge(lead_id: UUID, body: MergeIn, current: Current = Depends(auth.ad
         raise err(422, "Pick two different leads.", "same")
     await session.execute(update(Contact).where(Contact.lead_id == other.id).values(lead_id=keep.id, is_primary=False))
     await followups.close_all(other.id, current.user.id)
-    for model in (Activity, Quote, Sale, Followup):
+    for model in (Activity, Quote, Sale, Followup, Document):
         await session.execute(update(model).where(model.lead_id == other.id).values(lead_id=keep.id))
     for k in ("firm", "industry", "address", "city", "source", "product", "quantity_value", "price_quoted",
               "other_products", "customer_type", "gstin", "credit_days"):

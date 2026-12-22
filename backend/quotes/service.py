@@ -109,6 +109,11 @@ class QuoteService:
         return max(1, int((metres_a_box / length_m).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
 
     async def quote(self, q: QuoteRequest) -> dict:
+        return (await self.priced(q))[0]
+
+    async def priced(self, q: QuoteRequest) -> tuple[dict, dict]:
+        """The quote as the page shows it, and its plain numbers for the server's own use (a document's lines and the
+        lowest-price check): unit, lowest and qty as Decimals, never sent to the page."""
         s, items = await self._load()
         margin = s[f"margin_{q.tier}"]
         floor = s.get(f"floor_{q.tier}")  # lowest price = cost x this; optional (no row: no lowest shown)
@@ -231,4 +236,4 @@ class QuoteService:
                     rule = f"{count(s['label_moq_rolls'])} rolls"
                 result["moq"] = {"ok": ok, "message": None if ok else
                                  f"Below the dealer minimum: needs {rule} or billing of at least {inr(s['dealer_moq_billing'])} (before GST)."}
-        return result
+        return result, {"unit": unit, "lowest": lowest, "qty": Decimal(qty) if qty else None, "unit_name": unit_name}

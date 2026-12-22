@@ -14,6 +14,8 @@ stored in Supabase Postgres (`DATABASE_URL`), with an email to the owner for eac
 | `INQUIRY_RATE_LIMIT`, `INQUIRY_RATE_WINDOW` | Enquiries allowed per visitor, per seconds | 5 per 600 |
 | `STAFF_API_KEY` | The staff password for the staff quote (header `X-Staff-Key`). Unset: the staff quote is off. | unset |
 | `GMAIL_SENDER`, `GMAIL_APP_PASSWORD`, `NOTIFY_EMAIL` | Enquiry email | unset: no email |
+| `FIRM_ADDRESS`, `FIRM_PHONE` | The address and phone printed on quotations and proforma invoices | those on the website |
+| `BANK_ACCOUNT_NAME`, `BANK_NAME`, `BANK_ACCOUNT_NO`, `BANK_IFSC`, `BANK_UPI` | The account customers pay to, printed on proforma invoices. The number and IFSC go together, or a UPI ID alone. Never put these in the code or the database. | unset: no "Pay to" |
 | `SQL_ECHO` | `1` logs every SQL query (local debugging only; it logs customer details) | off |
 
 ## Endpoints
