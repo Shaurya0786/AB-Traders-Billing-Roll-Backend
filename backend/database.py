@@ -9,8 +9,10 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 
 import os
+import re
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,9 +35,26 @@ def set_session_context(session_id: str) -> Token:
 def reset_session_context(context: Token) -> None:
     session_context.reset(context)
 
+def engine_options(url: str) -> tuple[str, dict]:
+    """The address and settings to connect with. Supabase's pooler has two doors: 5432 gives each connection to one
+    server for as long as it is open, 15 in all, so a few of Vercel's servers, each keeping some open, used them all up
+    and every request failed. 6543 lends a connection for one transaction only. So: that door, nothing kept open
+    between requests, and no prepared statements remembered (the next transaction may be on another connection)."""
+    if "sqlite" in url:
+        return url, {"connect_args": {"check_same_thread": False}}
+    if "asyncpg" not in url:
+        return url, {}
+    return re.sub(r"(\.pooler\.supabase\.com):5432(?=/|$)", r"\1:6543", url), {
+        "poolclass": NullPool,
+        "connect_args": {"statement_cache_size": 0, "prepared_statement_cache_size": 0,
+                         "prepared_statement_name_func": lambda: f"__asyncpg_{uuid4()}__"},
+    }
+
+
+_url, _options = engine_options(DATABASE_URL)
 engine = create_async_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {},
+    _url,
+    **_options,
     # SQL logging is off: it printed every enquiry's name, email and phone to the server logs. SQL_ECHO=1 turns it on locally.
     echo=os.getenv("SQL_ECHO") == "1",
 )
