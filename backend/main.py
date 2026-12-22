@@ -10,7 +10,7 @@ from .inquiries import router as inquiries_router
 from .stats import router as stats_router
 from .quotes import router as quotes_router
 from .crm import activities as crm_activities, bank as crm_bank, entries as crm_entries, importer as crm_importer, leads as crm_leads
-from .crm import options as crm_options, router_auth as crm_auth_router, sales as crm_sales
+from .crm import documents as crm_documents, options as crm_options, router_auth as crm_auth_router, sales as crm_sales
 from .crm.migrate import add_columns, backfill_sheets
 from .crm.models import CRM_TABLES
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
@@ -63,6 +63,7 @@ app.include_router(crm_options.router)
 app.include_router(crm_leads.router)
 app.include_router(crm_activities.router)
 app.include_router(crm_sales.router)
+app.include_router(crm_documents.router)
 app.include_router(crm_importer.router)
 app.include_router(crm_entries.router)
 app.include_router(crm_bank.router)

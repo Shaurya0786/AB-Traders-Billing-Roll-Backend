@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text, Uuid
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -199,6 +199,32 @@ class Sale(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
+class Document(Base):
+    """A quotation or proforma invoice made for a lead. data is everything printed on it (seller, customer, lines, tax,
+    terms) as JSON, kept as it was that day, so the same PDF comes out later whatever changes since. The bank account is
+    not kept here: it comes from the environment (documents.py).
+    Numbers run 1, 2, 3 in each financial year (April to March), apart for each kind.
+    approval: a proforma made by office or field staff is a request (pending), with no number and no PDF to send, until
+    an admin approves it. Quotations, and what an admin makes, are approved as they are made."""
+    __tablename__ = "crm_documents"
+    __table_args__ = (UniqueConstraint("kind", "fy", "seq", name="uq_crm_documents_number"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    lead_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("crm_leads.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)                       # quotation or proforma
+    fy: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)                 # 26-27; these three: once approved
+    seq: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    number: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)            # QT/26-27/001
+    approval: Mapped[str] = mapped_column(String(10), nullable=False, default="approved", index=True)
+    decided_by: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    total: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2), nullable=True)     # with GST; none: a rates-only quotation
+    data: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class Payment(Base):
     """Money received against a sale."""
     __tablename__ = "crm_payments"
@@ -248,4 +274,4 @@ class Option(Base):
 # tables that hold CRM data; Postgres gets row-level security switched on for each (main.py), so Supabase's
 # public REST API cannot read them. The backend's own database login is not affected.
 CRM_TABLES = [m.__tablename__ for m in (StaffUser, StaffSession, LoginAttempt, AuditLog, Lead, Contact, Activity, Quote,
-                                         Sale, Payment, Followup, Option)]
+                                         Sale, Payment, Followup, Option, Document)]

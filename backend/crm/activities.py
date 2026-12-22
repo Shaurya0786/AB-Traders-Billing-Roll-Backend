@@ -17,20 +17,23 @@ from ..database import session
 from . import auth, followups
 from .auth import Current, audit, utcnow
 from .common import err, iso, money_text, today
-from .leads import HOT_FIRST, contacts_of, get_lead, lead_out, names, sale_out
-from .models import Activity, Lead, Sale
+from .leads import HOT_FIRST, contacts_of, document_out, get_lead, last_remarks, lead_out, names, sale_out
+from .models import Activity, Document, Lead, Sale
 
 router = APIRouter(prefix="/crm", tags=["crm"])
 
 LOGGED_KINDS = ("call", "visit", "whatsapp", "meeting")
-OUTCOMES = ("interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint")
+Outcome = Literal["interested", "call_back", "no_answer", "wrong_number", "not_interested", "sold", "all_good", "complaint"]
 NO_ANSWER_COLD = 3   # this many calls in a row with no answer make a lead cold
+NO_ANSWER_DAYS = (1, 2, 7, 15)   # days to the next try after 1, 2, 3 and more calls in a row with no answer
+NEED_DATE = ("interested", "call_back")   # these leads are open: they always have a next follow-up date
 
 # outcome -> (days to the next follow-up, or None to clear it; temperature; status)
 RULES = {
     "interested": (3, "hot", "interested"),
     "call_back": (1, "warm", "followup"),
-    "no_answer": (1, None, None),
+    "no_answer": (1, None, None),   # days: NO_ANSWER_DAYS
+    "wrong_number": (None, "cold", "not_interested"),
     "not_interested": (None, "cold", "not_interested"),
     # the sale itself is entered with its amount (sales.py), which marks it won and sets the after-sale follow-up;
     # until then, follow up tomorrow, so a sale whose amount was never entered is not forgotten
@@ -43,7 +46,7 @@ RULES = {
 
 class ActivityIn(BaseModel):
     kind: Literal["call", "visit", "whatsapp", "meeting", "note"]
-    outcome: Optional[Literal["interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint"]] = None
+    outcome: Optional[Outcome] = None
     remark: Optional[str] = Field(None, max_length=2000)
     pending: bool = False                 # started now (a visit checked in at, a call dialled), logged later
     lat: Optional[float] = Field(None, ge=-90, le=90)
@@ -54,7 +57,7 @@ class ActivityIn(BaseModel):
 
 
 class ActivityDone(BaseModel):
-    outcome: Literal["interested", "call_back", "no_answer", "not_interested", "sold", "all_good", "complaint"]
+    outcome: Outcome
     remark: Optional[str] = Field(None, max_length=2000)
     followup_on: Optional[str] = None
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
@@ -85,8 +88,11 @@ def need_remark(kind: str, remark: Optional[str]) -> str:
 def apply_outcome(lead: Lead, outcome: str, user_id, followup, temperature) -> None:
     """What an outcome does to the lead."""
     days, temp, status = RULES[outcome]
+    if followup is None and outcome in NEED_DATE and lead.status != "won":
+        raise err(422, "Pick the next follow-up date, so this lead is not forgotten.", "followup_required")
     if outcome == "no_answer":
         lead.no_answer_count = (lead.no_answer_count or 0) + 1
+        days = NO_ANSWER_DAYS[min(lead.no_answer_count, len(NO_ANSWER_DAYS)) - 1]
         if lead.no_answer_count >= NO_ANSWER_COLD:
             temp = "cold"
     else:
@@ -253,6 +259,9 @@ async def home(current: Current = Depends(auth.staff)):
     fq = select(Lead).where(Lead.next_followup_on <= t, Lead.status.not_in(("lost", "not_interested")))
     fq = auth.own_rows(fq, Lead.assigned_to, current)
     follow = (await session.execute(fq.order_by(Lead.next_followup_on, HOT_FIRST).limit(200))).scalars().all()
+    # open leads with no date at all: on no other list, so they are shown here until someone sets one
+    nq = select(Lead).where(Lead.next_followup_on.is_(None), Lead.status.in_(("interested", "followup")))
+    no_date = (await session.execute(auth.own_rows(nq, Lead.assigned_to, current).order_by(HOT_FIRST, Lead.updated_at).limit(50))).scalars().all()
     reorder = await reorders_due(current, t)
     follow_ids = {l.id for l in follow}
     reorder = [r for r in reorder if r[0] not in follow_ids]
@@ -267,16 +276,26 @@ async def home(current: Current = Depends(auth.staff)):
     sales = [x for x in both if x.approval == "approved"]
     waiting = [x for x in both if x.approval == "pending"]
 
+    # proforma invoices: admins see every one waiting; staff see their own waiting, and those decided in the last 3 days
+    if current.is_admin:
+        dq = select(Document).where(Document.approval == "pending")
+    else:
+        dq = select(Document).where(Document.user_id == current.user.id, or_(
+            Document.approval == "pending",
+            and_(Document.decided_by != current.user.id, Document.decided_at >= utcnow() - timedelta(days=3))))
+    docs = (await session.execute(dq.order_by(Document.created_at).limit(100))).scalars().all()
+
     # the leads not loaded yet (reorders, approvals) in one trip, then every lead's contacts in one
     known = {l.id: l for l in fresh + follow}
     known.update(pend_leads)
-    missing = {r[0] for r in reorder} | {w.lead_id for w in waiting}
+    missing = {r[0] for r in reorder} | {w.lead_id for w in waiting} | {d.lead_id for d in docs}
     missing -= set(known)
     if missing:
         known.update({l.id: l for l in (await session.execute(select(Lead).where(Lead.id.in_(missing)))).scalars()})
     reorder_leads = {r[0]: known[r[0]] for r in reorder if r[0] in known}
     wait_leads = {w.lead_id: known[w.lead_id] for w in waiting if w.lead_id in known}
-    cs = await contacts_of(list({*pend_leads, *(l.id for l in fresh), *(l.id for l in follow), *reorder_leads, *wait_leads}))
+    shown = list({*pend_leads, *(l.id for l in fresh), *(l.id for l in follow), *(l.id for l in no_date), *reorder_leads, *wait_leads, *(d.lead_id for d in docs)})
+    cs, said = await contacts_of(shown), await last_remarks(shown)
     total = sum((s.amount for s in sales), Decimal("0"))
     received = sum((s.received for s in sales), Decimal("0"))
     people: dict = {}
@@ -290,7 +309,7 @@ async def home(current: Current = Depends(auth.staff)):
         return {"id": str(l.id), "firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None,
                 "phone_display": c[0].phone_display if c else None, "status": l.status, "temperature": l.temperature,
                 "next_followup_on": l.next_followup_on.isoformat() if l.next_followup_on else None,
-                "assigned_name": who.get(l.assigned_to), "product": l.product, "city": l.city, **extra}
+                "assigned_name": who.get(l.assigned_to), "product": l.product, "city": l.city, "last_remark": said.get(l.id), **extra}
 
     return {
         "today": t.isoformat(),
@@ -299,9 +318,11 @@ async def home(current: Current = Depends(auth.staff)):
             "new_leads": [brief(l) for l in fresh],
             "approvals": [{**sale_out(w, who), "lead": brief(wait_leads[w.lead_id])} for w in waiting if w.lead_id in wait_leads]
                          if current.is_admin else [],
+            "documents": [{**document_out(d, who), "lead": brief(known[d.lead_id])} for d in docs if d.lead_id in known],
         },
         "followups": {
             "due": [brief(l, overdue_days=(t - l.next_followup_on).days) for l in follow],
+            "no_date": [brief(l) for l in no_date],
             "reorders": [brief(reorder_leads[lid], expected_on=exp.isoformat(), usual_gap_days=gap, last_sale_on=last.isoformat())
                          for lid, exp, gap, last in sorted(reorder, key=lambda r: r[1]) if lid in reorder_leads],
         },

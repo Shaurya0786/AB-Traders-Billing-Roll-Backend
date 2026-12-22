@@ -46,6 +46,9 @@ class InquiryCreate(BaseModel):
     roll_diameter: Optional[int] = Field(None, ge=0, le=100000)
     exact_quantity: Optional[int] = Field(None, ge=0, le=10_000_000)
 
+    # a box people never see (hidden on the form); a program that fills every box fills it too (inquiries/spam.py)
+    reference_code: Optional[str] = Field(None, max_length=500)
+
     # the products in the visitor's cart, if any (at most 50)
     items: list[InquiryItemCreate] = Field(default_factory=list, max_length=50)
 
