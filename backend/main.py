@@ -40,12 +40,18 @@ app.add_middleware(SQLAlchemyMiddleware)
 @app.on_event("startup")
 async def init_tables():
     async with engine.begin() as conn:
+        postgres = conn.dialect.name == "postgresql"
+        if postgres:   # several servers can start at once: one at a time here, or they trip over a new table
+            await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(727001)")
         await conn.run_sync(Base.metadata.create_all)
         added = await add_columns(conn)
-        if conn.dialect.name == "postgresql":
+        if postgres:
             # Supabase's public REST API can read any table without row-level security; with it on and no policies,
             # that API sees nothing. This backend logs in as the table owner, which RLS does not restrict.
-            for table in CRM_TABLES:
+            # Only where it is still off: switching it on locks the table, which can clash with people using the CRM.
+            off = (await conn.exec_driver_sql("SELECT relname FROM pg_class WHERE relkind = 'r' AND NOT relrowsecurity "
+                                              "AND relnamespace = current_schema()::regnamespace")).scalars().all()
+            for table in set(CRM_TABLES) & set(off):
                 await conn.exec_driver_sql(f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY')
     async with async_session_factory() as db:
         await crm_options.seed_defaults(db)   # the lead sheet's lists, the first time only

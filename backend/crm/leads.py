@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from ..database import session
 from . import auth, followups, phones
 from .auth import Current, audit, utcnow
-from .common import cell, err, iso, money_text, today
+from .common import cell, clean_gstin, err, iso, money_text, today
 from .options import HSN_OF
 from .models import STATUSES, TEMPERATURES, Activity, Contact, Document, Followup, Lead, Payment, Quote, Sale, StaffUser
 
@@ -157,6 +157,7 @@ class LeadIn(BaseModel):
     product: Optional[str] = Field(None, max_length=200)
     quantity_value: Optional[str] = Field(None, max_length=200)
     other_products: Optional[str] = Field(None, max_length=2000)
+    gstin: Optional[str] = Field(None, max_length=30)
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
     assigned_to: Optional[UUID] = None   # admins only; staff's leads are their own
 
@@ -192,6 +193,7 @@ async def add_lead(body: LeadIn, current: Current = Depends(auth.staff)):
         assigned = target.id
     fields = {k: (v.strip() if isinstance(v, str) else v) or None
               for k, v in body.model_dump(exclude={"phone", "name", "assigned_to"}).items()}
+    fields["gstin"] = clean_gstin(body.gstin)
     try:
         lead = await create_lead(fields, phone, body.phone, body.name, assigned, current.user.id)
     except IntegrityError:  # the same number saved a moment ago by someone else
@@ -351,7 +353,7 @@ class LeadPatch(BaseModel):
     price_quoted: Optional[str] = Field(None, max_length=200)   # a price told on the phone; calculator quotes are saved as quotes
     other_products: Optional[str] = Field(None, max_length=2000)
     customer_type: Optional[Literal["retail", "dealer"]] = None
-    gstin: Optional[str] = Field(None, max_length=20)
+    gstin: Optional[str] = Field(None, max_length=30)
     credit_days: Optional[int] = Field(None, ge=0, le=365)
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
     next_followup_on: Optional[date] = None
@@ -364,6 +366,8 @@ class LeadPatch(BaseModel):
 async def edit_lead(lead_id: UUID, body: LeadPatch, current: Current = Depends(auth.staff)):
     lead = await get_lead(lead_id, current)
     changes = body.model_dump(exclude_unset=True)
+    if "gstin" in changes:
+        changes["gstin"] = clean_gstin(body.gstin)
     if "assigned_to" in changes:
         auth.only_admin(current, "Only an admin can give a lead to someone else.")
         target = await session.get(StaffUser, body.assigned_to) if body.assigned_to else None

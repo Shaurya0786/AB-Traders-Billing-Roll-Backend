@@ -494,6 +494,23 @@ def test_lists_are_seeded_and_edited_by_admins(client, admin):
     assert client.post("/crm/options", headers=bearer(admin), json={"kind": "source", "value": "trade fair"}).status_code == 409
 
 
+def test_gst_number_is_optional_and_checked(client, admin):
+    tok, _ = person(client, admin, "fieldgst")
+    own = "03ABMPD5870E1ZW"   # the firm's own, printed on the website
+    assert new_lead(client, tok, "9000071001")["gstin"] is None
+    assert new_lead(client, tok, "9000071002", gstin="  ")["gstin"] is None
+    lead = new_lead(client, tok, "9000071003", gstin=" 03abmpd 5870e1zw ")
+    assert lead["gstin"] == own
+    bad = {"gstin": own[:-1] + "X"}
+    r = client.post("/crm/leads", headers=bearer(tok), json={"phone": "9000071004", **bad})
+    assert r.status_code == 422 and r.json()["detail"]["reason"] == "bad_gstin"
+    new_lead(client, tok, "9000071004")            # nothing was saved the first time
+    edit = lambda **kw: client.patch(f"/crm/leads/{lead['id']}", headers=bearer(tok), json=kw)
+    assert edit(**bad).status_code == 422
+    assert edit(city="Test Town").json()["gstin"] == own
+    assert edit(gstin="").json()["gstin"] is None
+
+
 # ---------- import ----------
 
 def sheet_csv(rows):

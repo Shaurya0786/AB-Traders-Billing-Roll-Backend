@@ -11,7 +11,7 @@ GSTIN_DL = "07AAAAA0000A1Z"   # the check character is added below
 
 
 def with_check(g14):
-    from backend.crm.documents import good_gstin
+    from backend.crm.common import good_gstin
     return next(g14 + c for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" if good_gstin(g14 + c))
 
 
@@ -317,7 +317,8 @@ def test_long_document_runs_to_more_pages(client, admin):
 
 
 def test_words_years_and_gstin_check():
-    from backend.crm.documents import amount_words, fiscal_year, good_gstin
+    from backend.crm.common import good_gstin
+    from backend.crm.documents import amount_words, fiscal_year
     assert amount_words(Decimal("125000.50")) == "Rupees one lakh twenty five thousand and fifty paise only"
     assert amount_words(Decimal("10000000")) == "Rupees one crore only" and amount_words(Decimal("719")) == "Rupees seven hundred nineteen only"
     assert fiscal_year(date(2027, 3, 31)) == "26-27" and fiscal_year(date(2027, 4, 1)) == "27-28"
