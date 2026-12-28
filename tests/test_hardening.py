@@ -98,3 +98,15 @@ def test_reset_refuses_production():
     with pytest.raises(SystemExit):
         guard("postgresql+asyncpg://user:pw@db.example/prod", force=False)
     guard("sqlite+aiosqlite:///./local.db", force=False)
+
+
+def test_database_connections_are_not_kept_open():
+    from sqlalchemy.pool import NullPool
+    from backend.database import engine_options
+    pooler = "postgresql+asyncpg://u.x:p5432@aws-0-test.pooler.supabase.com"
+    url, options = engine_options(pooler + ":5432/postgres")
+    assert url == pooler + ":6543/postgres" and options["poolclass"] is NullPool
+    assert options["connect_args"]["statement_cache_size"] == 0
+    assert engine_options(pooler + ":6543/postgres")[0] == pooler + ":6543/postgres"
+    assert engine_options("postgresql+asyncpg://u:p@localhost:5432/x")[0].endswith("@localhost:5432/x")   # only Supabase's
+    assert "poolclass" not in engine_options("sqlite+aiosqlite:///x.db")[1]
