@@ -73,9 +73,10 @@ def test_follow_ups_done_late_moved_missed_and_after_sale(client, admin):
     assert [f["state"] for f in page(client, tok, b)["followups"]] == ["missed"]
 
     days = [t + timedelta(days=d) for d in range(-4, 9)]
+    ahead = (t + timedelta(days=3)).month != t.month        # R1 and R2 are due next month: counted there, once it starts
     got = counts(client, admin, uid, days)
     assert {k: got[k] for k in ("due", "done", "on_time", "late", "moved", "missed")} == \
-        {"due": 4, "done": 2, "on_time": 1, "late": 1, "moved": 1, "missed": 1}
+        {"due": 4 - 2 * ahead, "done": 2 - ahead, "on_time": 1 - ahead, "late": 1, "moved": 1 - ahead, "missed": 1}
 
     # after a sale (approved): an after-sale follow-up a week on, or on the day picked
     c = new_lead(client, tok, "9000060003", firm="Follow Test Three")["id"]
@@ -89,7 +90,7 @@ def test_follow_ups_done_late_moved_missed_and_after_sale(client, admin):
     got = counts(client, admin, uid, days)
     if (t + timedelta(days=7)).month != t.month:            # due next month: counted there, once it starts
         got["after_sale_due"], got["after_sale_done"], got["done"] = got["after_sale_due"] + 1, got["after_sale_done"] + 1, got["done"] + 1
-    assert got["after_sale_due"] == 1 and got["after_sale_done"] == 1 and got["done"] == 3
+    assert got["after_sale_due"] == 1 and got["after_sale_done"] == 1 and got["done"] == 3 - ahead
 
     d = new_lead(client, tok, "9000060004", firm="Follow Test Four")["id"]
     pick = (t + timedelta(days=12)).isoformat()
