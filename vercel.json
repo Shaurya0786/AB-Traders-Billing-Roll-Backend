@@ -10,5 +10,12 @@
       "src": "/(.*)",
       "dest": "api/index.py"
     }
-  ]
+  ],
+  "schedules": {
+    "crm-alerts": {
+      "schedule": "*/15 3-15 * * *",
+      "path": "/crm/notify/run",
+      "requestMethod": "GET"
+    }
+  }
 }
