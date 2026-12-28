@@ -17,11 +17,11 @@ from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..database import session
-from . import auth, followups, phones
+from . import auth, followups, phones, visits
 from .auth import Current, audit, utcnow
 from .common import cell, clean_gstin, err, iso, money_text, today
 from .options import HSN_OF
-from .models import STATUSES, TEMPERATURES, Activity, Contact, Document, Followup, Lead, Payment, Quote, Sale, StaffUser
+from .models import STATUSES, TEMPERATURES, Activity, Contact, Document, Followup, Lead, Payment, Quote, Sale, Sample, StaffUser
 
 router = APIRouter(prefix="/crm/leads", tags=["crm"])
 
@@ -91,6 +91,7 @@ def lead_out(lead: Lead, contacts: list, who: dict) -> dict:
         "gstin": lead.gstin, "credit_days": lead.credit_days,
         "assigned_to": str(lead.assigned_to) if lead.assigned_to else None, "assigned_name": who.get(lead.assigned_to),
         "next_followup_on": lead.next_followup_on.isoformat() if lead.next_followup_on else None,
+        "followup_time": lead.followup_time, "rate_on": lead.rate_on.isoformat() if lead.rate_on else None,
         "last_contact_at": iso(lead.last_contact_at), "last_contact_name": who.get(lead.last_contact_by),
         "last_contact_by": str(lead.last_contact_by) if lead.last_contact_by else None,
         "no_answer_count": lead.no_answer_count or 0,
@@ -288,6 +289,7 @@ async def list_leads(
 @router.get("/{lead_id}")
 async def lead_page(lead_id: UUID, current: Current = Depends(auth.staff)):
     """The lead, its contacts, and its timeline: activities, quotes and sales with their payments."""
+    from . import limits, samples   # they import leads
     lead = await get_lead(lead_id, current)
     who = await names()
     acts = (await session.execute(
@@ -300,6 +302,7 @@ async def lead_page(lead_id: UUID, current: Current = Depends(auth.staff)):
     fus = (await session.execute(select(Followup).where(Followup.lead_id == lead.id)
                                  .order_by(Followup.due_on.desc(), Followup.set_on.desc()).limit(200))).scalars().all()
     docs = (await session.execute(select(Document).where(Document.lead_id == lead.id).order_by(Document.created_at.desc()).limit(100))).scalars().all()
+    given = (await session.execute(select(Sample).where(Sample.lead_id == lead.id).order_by(Sample.created_at.desc()))).scalars().all()
     by_sale: dict = {}
     for p in pays:
         by_sale.setdefault(p.sale_id, []).append({"amount": money_text(p.amount), "received_on": p.received_on.isoformat()})
@@ -307,13 +310,16 @@ async def lead_page(lead_id: UUID, current: Current = Depends(auth.staff)):
         "lead": lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), who),
         "timeline": [{"id": str(a.id), "kind": a.kind, "state": a.state, "outcome": a.outcome, "remark": a.remark,
                       "by": who.get(a.user_id), "user_id": str(a.user_id) if a.user_id else None,
-                      "at": iso(a.created_at), "done_at": iso(a.done_at), "has_location": a.lat is not None, "ref_id": a.ref_id} for a in acts],
+                      "at": iso(a.created_at), "done_at": iso(a.done_at), "has_location": a.lat is not None, "ref_id": a.ref_id,
+                      **({"proof": visits.proof(a, lead)} if a.kind == "visit" else {})} for a in acts],
         "quotes": [{"id": str(qq.id), "title": qq.title, "tier": qq.tier, "unit_price": qq.unit_price, "quantity": qq.quantity,
                     "amount": money_text(qq.amount), "freight": money_text(qq.freight), "by": who.get(qq.user_id),
                     "at": iso(qq.created_at), "hsn": HSN_OF.get(json.loads(qq.request).get("product"), "")} for qq in quotes],
         "documents": [document_out(d, who) for d in docs],
         "sales": [sale_out(s, who, by_sale.get(s.id, [])) for s in sales],
         "followups": [followups.out(f, who) for f in fus],
+        "samples": [samples.out(x, who) for x in given],
+        "limit": limits.step_out(limits.steps(lead, sales, given)),   # what comes next, and by when
     }
 
 
@@ -327,18 +333,60 @@ def document_out(d: Document, who: dict) -> dict:
                        "quantity": l["quantity"], "hsn": l["hsn"], "about": " · ".join(v for _, v in l["specs"])} for l in x["lines"]]}
 
 
+class Missing(BaseModel):
+    """What the lead had no record of, asked for while saving a sale or samples."""
+    firm: Optional[str] = Field(None, max_length=200)
+    name: Optional[str] = Field(None, max_length=100)
+    address: Optional[str] = Field(None, max_length=1000)
+    city: Optional[str] = Field(None, max_length=100)
+    gstin: Optional[str] = Field(None, max_length=30)
+
+
+async def fill_missing(lead: Lead, m: Optional[Missing]) -> None:
+    """Fills only what is empty on the lead: what is already there is changed under Details, never by accident here."""
+    if not m:
+        return
+    for k in ("firm", "address", "city", "gstin"):
+        v = clean_gstin(m.gstin) if k == "gstin" else (getattr(m, k) or "").strip()
+        # an imported lead often has only its city in the address: that is no address yet
+        if v and (not getattr(lead, k) or (k == "address" and lead.address == lead.city)):
+            setattr(lead, k, v)
+    if (m.name or "").strip():
+        c = (await session.execute(select(Contact).where(Contact.lead_id == lead.id, Contact.is_primary.is_(True)))).scalar_one_or_none()
+        if c and not c.name:
+            c.name = m.name.strip()
+
+
+async def rate_told(lead: Lead, rate: Optional[str], by) -> None:
+    """A rate told to them, when it is not the one already on the lead."""
+    told = (rate or "").strip()
+    if told and told != lead.price_quoted:
+        lead.price_quoted, lead.rate_on = told, today()
+        await note(lead.id, by, "rate", f"Rate told: {told}")
+
+
 def sale_out(s: Sale, who: dict, payments: Optional[list] = None) -> dict:
     out = {"id": str(s.id), "lead_id": str(s.lead_id), "amount": money_text(s.amount), "sale_on": s.sale_on.isoformat(),
-           "products": s.products, "source": s.source, "closed_by": who.get(s.closed_by),
+           "products": s.products, "items": json.loads(s.items) if s.items else [], "quoted": s.quoted, "source": s.source, "closed_by": who.get(s.closed_by),
            "closed_by_id": str(s.closed_by) if s.closed_by else None,
            "received": money_text(s.received), "balance": money_text(s.amount - s.received),
            "payment_status": s.payment_status, "due_on": s.due_on.isoformat() if s.due_on else None, "note": s.note,
            "followup_on": s.followup_on.isoformat() if s.followup_on else None,
            "approval": s.approval, "decided_by": who.get(s.decided_by), "decided_at": iso(s.decided_at),
-           "reject_reason": s.reject_reason, "created_at": iso(s.created_at)}
+           "reject_reason": s.reject_reason, "created_at": iso(s.created_at), "order": order_out(s)}
     if payments is not None:
         out["payments"] = payments
     return out
+
+
+def order_out(s: Sale) -> Optional[dict]:
+    """Where the order is; none for a sale not approved yet, or from before orders were followed."""
+    if s.approval != "approved" or not s.stage:
+        return None
+    day = lambda d: d.isoformat() if d else None
+    return {"stage": s.stage, "on": day(s.stage_on), "due": day(s.stage_due), "note": s.stage_note, "ship_by": day(s.ship_by),
+            "late_days": max((today() - s.stage_due).days, 0) if s.stage_due else 0,
+            "transport": s.transport, "bilty_no": s.bilty_no, "boxes": s.boxes}
 
 
 class LeadPatch(BaseModel):
@@ -366,6 +414,7 @@ class LeadPatch(BaseModel):
 async def edit_lead(lead_id: UUID, body: LeadPatch, current: Current = Depends(auth.staff)):
     lead = await get_lead(lead_id, current)
     changes = body.model_dump(exclude_unset=True)
+    given = None
     if "gstin" in changes:
         changes["gstin"] = clean_gstin(body.gstin)
     if "assigned_to" in changes:
@@ -374,26 +423,40 @@ async def edit_lead(lead_id: UUID, body: LeadPatch, current: Current = Depends(a
         if not target or not target.active:
             raise err(422, "Pick an active person to give the lead to.", "bad_person")
         if lead.assigned_to != target.id:
+            lead.given_at = utcnow()   # their time to call it starts now
+            given = target
             await note(lead.id, current.user.id, "given", f"Given to {target.name}")
         lead.assigned_to = target.id
     if "name" in changes:
         primary = (await session.execute(select(Contact).where(Contact.lead_id == lead.id, Contact.is_primary.is_(True)))).scalar_one_or_none()
         if primary:
             primary.name = (body.name or "").strip() or None
-    if body.status and lead.status == "lost":   # reopened: it is no longer lost
+    if body.status and lead.status in followups.CLOSED_STATUSES:   # reopened: it is no longer lost
         lead.lost_reason = lead.lost_note = None
+    told = (changes.get("price_quoted") or "").strip()
+    if told and told != lead.price_quoted:
+        lead.rate_on = today()
+        await note(lead.id, current.user.id, "rate", f"Rate told: {told}")
+    if "next_followup_on" in changes:
+        lead.followup_time = None
     for k in EDITABLE:
         if k in changes:
             v = changes[k]
             setattr(lead, k, (v.strip() or None) if isinstance(v, str) else v)
+    if (body.clear_followup or ("next_followup_on" in changes and not body.next_followup_on)) and lead.status in ("interested", "followup"):
+        raise err(422, "Pick the next follow-up date, so this lead is not forgotten.", "followup_required")
     if body.clear_followup:
         lead.next_followup_on = None
     lead.updated_at = utcnow()
     await followups.track(lead, current.user.id)
     await audit(current.user.id, "lead_changed", "lead", lead.id,
                 **{k: v for k, v in changes.items() if k not in ("name",)})
+    cs = (await contacts_of([lead.id])).get(lead.id, [])
+    if given and given.id != current.user.id:
+        from . import notify
+        await notify.tell([given.id], "lead", "A lead was given to you", notify.lead_name(lead, cs), f"/lead/{lead.id}")
     await session.commit()
-    return lead_out(lead, (await contacts_of([lead.id])).get(lead.id, []), await names())
+    return lead_out(lead, cs, await names())
 
 
 class ContactIn(BaseModel):
@@ -451,7 +514,7 @@ async def merge(lead_id: UUID, body: MergeIn, current: Current = Depends(auth.ad
         raise err(422, "Pick two different leads.", "same")
     await session.execute(update(Contact).where(Contact.lead_id == other.id).values(lead_id=keep.id, is_primary=False))
     await followups.close_all(other.id, current.user.id)
-    for model in (Activity, Quote, Sale, Followup, Document):
+    for model in (Activity, Quote, Sale, Followup, Document, Sample):
         await session.execute(update(model).where(model.lead_id == other.id).values(lead_id=keep.id))
     for k in ("firm", "industry", "address", "city", "source", "product", "quantity_value", "price_quoted",
               "other_products", "customer_type", "gstin", "credit_days"):

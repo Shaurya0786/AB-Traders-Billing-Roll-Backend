@@ -63,11 +63,13 @@ class StaffPatch(BaseModel):
     clear_email: bool = False
     kind: Optional[Literal["admin", "office", "field"]] = None
     active: Optional[bool] = None
+    takes_enquiries: Optional[bool] = None   # new website enquiries go to these people in turn
     move_leads_to: Optional[UUID] = None   # when archiving: who gets their leads (none: unassigned, for an admin)
 
 
 def person(u: StaffUser) -> dict:
-    return {"id": str(u.id), "name": u.name, "login": u.login, "kind": u.kind, "active": u.active, "email": u.email}
+    return {"id": str(u.id), "name": u.name, "login": u.login, "kind": u.kind, "active": u.active, "email": u.email,
+            "takes_enquiries": bool(u.takes_enquiries)}
 
 
 def signed_in(user: StaffUser, token: str, expires) -> dict:

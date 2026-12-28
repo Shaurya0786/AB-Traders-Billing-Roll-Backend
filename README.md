@@ -16,6 +16,8 @@ stored in Supabase Postgres (`DATABASE_URL`), with an email to the owner for eac
 | `GMAIL_SENDER`, `GMAIL_APP_PASSWORD`, `NOTIFY_EMAIL` | Enquiry email | unset: no email |
 | `FIRM_ADDRESS`, `FIRM_PHONE` | The address and phone printed on quotations and proforma invoices | those on the website |
 | `BANK_ACCOUNT_NAME`, `BANK_NAME`, `BANK_ACCOUNT_NO`, `BANK_IFSC`, `BANK_UPI` | The account customers pay to, printed on proforma invoices. The number and IFSC go together, or a UPI ID alone. Never put these in the code or the database. | unset: no "Pay to" |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | The key pair for phone notifications (make one: `python -m backend.scripts.make_vapid_keys`). The private one is a secret. | unset: the bell works, phones get nothing |
+| `CRON_SECRET` | Lets a scheduler call `/crm/notify/run` every few minutes (header `Authorization: Bearer <it>`), so timed notifications go out when nobody has the CRM open. | unset: that address is off |
 | `SQL_ECHO` | `1` logs every SQL query (local debugging only; it logs customer details) | off |
 
 ## Endpoints
@@ -27,6 +29,11 @@ stored in Supabase Postgres (`DATABASE_URL`), with an email to the owner for eac
   as their own lines, worked out from the `pricing_settings` and `pricing_items` tables. The rates stay in the database
   (this repository is public, so they are never in the code); the endpoints return worked-out prices only.
 - `GET /stats`, `GET /health`.
+
+## CRM backups
+
+Once a week the CRM keeps a copy of its data (the last 8); an admin can make or download one in the CRM. To put one
+into an empty database: `DATABASE_URL=... python -m backend.scripts.restore_backup <file.zip>`.
 
 ## Local run and tests
 

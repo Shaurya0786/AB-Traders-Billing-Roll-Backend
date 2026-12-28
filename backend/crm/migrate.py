@@ -11,6 +11,23 @@ NEW_COLUMNS = [
     ("crm_leads", "sheet_type", "VARCHAR(100)"),
     ("crm_leads", "sheet", "VARCHAR(200)"),
     ("staff_users", "daily_sheet_type", "VARCHAR(100)"),
+    ("staff_users", "takes_enquiries", "BOOLEAN"),
+    ("crm_leads", "followup_time", "VARCHAR(5)"),
+    ("crm_leads", "rate_on", "DATE"),
+    ("crm_leads", "shop_lat", "FLOAT"),
+    ("crm_leads", "shop_lng", "FLOAT"),
+    ("crm_leads", "shop_visit", "VARCHAR(36)"),
+    ("crm_activities", "checked", "VARCHAR(3)"),
+    ("crm_sales", "stage", "VARCHAR(12)"),
+    ("crm_sales", "stage_on", "DATE"),
+    ("crm_sales", "stage_due", "DATE"),
+    ("crm_sales", "stage_note", "VARCHAR(300)"),
+    ("crm_sales", "ship_by", "DATE"),
+    ("crm_sales", "transport", "VARCHAR(100)"),
+    ("crm_sales", "bilty_no", "VARCHAR(60)"),
+    ("crm_sales", "boxes", "INTEGER"),
+    ("crm_sales", "items", "TEXT"),
+    ("crm_sales", "quoted", "VARCHAR(200)"),
 ]
 
 

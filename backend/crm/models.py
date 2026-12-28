@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -30,6 +30,7 @@ class StaffUser(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     daily_leads: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)   # new leads from the bank each day
     daily_sheet_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)   # ...only of this sheet type
+    takes_enquiries: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)       # website enquiries go to these people in turn
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
@@ -102,7 +103,7 @@ class Lead(Base):
     other_products: Mapped[Optional[str]] = mapped_column(Text, nullable=True)          # other products needed, a note
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="new", index=True)
     temperature: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
-    lost_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    lost_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)      # also why a lead is not interested
     lost_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     customer_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)     # retail or dealer
     gstin: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
@@ -110,6 +111,11 @@ class Lead(Base):
     assigned_to: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_by: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
     next_followup_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True, index=True)
+    followup_time: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)      # "16:00" when they named a time (Indian time)
+    rate_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)                # the day they were last given a rate
+    shop_lat: Mapped[Optional[float]] = mapped_column(Float, nullable=True)             # where the shop is: from the first visit
+    shop_lng: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    shop_visit: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)        # that visit
     last_contact_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_contact_by: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
     no_answer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)    # calls in a row with no answer
@@ -149,6 +155,7 @@ class Activity(Base):
     lat: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     lng: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     accuracy_m: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    checked: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)            # a visit an admin looked at: ok or bad
     ref_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)            # the quote, sale or payment
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     done_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -185,6 +192,8 @@ class Sale(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     sale_on: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     products: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    items: Mapped[Optional[str]] = mapped_column(Text, nullable=True)                   # JSON: what was ordered, each with its quantity, rate and quoted price
+    quoted: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)           # the rate they had been told when it was sold
     source: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)           # the lead's source when sold
     quote_id: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("crm_quotes.id", ondelete="SET NULL"), nullable=True)
     received: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal("0"))
@@ -196,7 +205,78 @@ class Sale(Base):
     decided_by: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     reject_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    # where the order is (orders.py); none on a sale from before orders were followed
+    stage: Mapped[Optional[str]] = mapped_column(String(12), nullable=True, index=True)
+    stage_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    stage_due: Mapped[Optional[date]] = mapped_column(Date, nullable=True)            # the next step must be done by this day
+    stage_note: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    ship_by: Mapped[Optional[date]] = mapped_column(Date, nullable=True)              # the day promised to the customer
+    transport: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    bilty_no: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    boxes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class Sample(Base):
+    """Samples given to a lead. state: sent (find out on due_on whether they came), arrived (ask on due_on how they
+    printed), done (result: good or bad)."""
+    __tablename__ = "crm_samples"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    lead_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("crm_leads.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
+    what: Mapped[str] = mapped_column(String(200), nullable=False)
+    how: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)             # courier and its number, or by hand
+    rate: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)            # the rate told with them
+    sent_on: Mapped[date] = mapped_column(Date, nullable=False)
+    state: Mapped[str] = mapped_column(String(10), nullable=False, default="sent", index=True)
+    due_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    arrived_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    result: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class Notification(Base):
+    """News for one person (a lead given, a sale to approve, the evening's summary). What is due is not kept here: it is
+    worked out each time (limits.py), so it goes away by itself once done. key: the same news is told once."""
+    __tablename__ = "crm_notifications"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="uq_crm_notifications_key"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    body: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    link: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)            # the CRM screen, after the #
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class PushDevice(Base):
+    """A phone or computer that asked for notifications: its address at the browser's own push service, and the keys that
+    lock each message so only that browser can read it."""
+    __tablename__ = "crm_push_devices"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    endpoint: Mapped[str] = mapped_column(String(1000), nullable=False, unique=True)
+    p256dh: Mapped[str] = mapped_column(String(200), nullable=False)
+    auth: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class Backup(Base):
+    """A copy of the CRM's data as a zip (backup.py). The last few are kept."""
+    __tablename__ = "crm_backups"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    made_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    auto: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    rows: Mapped[int] = mapped_column(Integer, nullable=False)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
 
 
 class Document(Base):
@@ -274,4 +354,4 @@ class Option(Base):
 # tables that hold CRM data; Postgres gets row-level security switched on for each (main.py), so Supabase's
 # public REST API cannot read them. The backend's own database login is not affected.
 CRM_TABLES = [m.__tablename__ for m in (StaffUser, StaffSession, LoginAttempt, AuditLog, Lead, Contact, Activity, Quote,
-                                         Sale, Payment, Followup, Option, Document)]
+                                         Sale, Payment, Followup, Option, Document, Sample, Notification, PushDevice, Backup)]

@@ -13,7 +13,8 @@ from fastapi.routing import APIRoute
 
 from test_crm_leads import admin, bearer, new_lead, person, reason  # noqa: F401  (admin is a fixture)
 
-PUBLIC = {("GET", "/crm/setup"), ("POST", "/crm/setup"), ("POST", "/crm/auth/login")}
+PUBLIC = {("GET", "/crm/setup"), ("POST", "/crm/setup"), ("POST", "/crm/auth/login"),
+          ("GET", "/crm/notify/run"), ("POST", "/crm/notify/run")}   # the scheduler: its own key, tested in test_crm_phase1
 ADMIN_ONLY = {
     ("GET", "/crm/staff"), ("POST", "/crm/staff"), ("PATCH", "/crm/staff/{staff_id}"),
     ("POST", "/crm/staff/{staff_id}/password"), ("POST", "/crm/staff/{staff_id}/logout"),
@@ -24,6 +25,8 @@ ADMIN_ONLY = {
     ("GET", "/crm/bank"), ("POST", "/crm/bank/give"), ("POST", "/crm/bank/daily"), ("POST", "/crm/bank/take-back"),
     ("POST", "/crm/bank/sheet-type"), ("POST", "/crm/documents/{document_id}/approve"),
               ("POST", "/crm/documents/{document_id}/reject"),
+    ("POST", "/crm/activities/{activity_id}/check"), ("GET", "/crm/team"), ("GET", "/crm/week"),
+    ("GET", "/crm/backups"), ("POST", "/crm/backups"), ("GET", "/crm/backups/{backup_id}"),
 }
 
 
@@ -55,7 +58,7 @@ def crm_routes():
 def fill(path: str) -> str:
     return path.replace("{", "").replace("}", "").replace("staff_id", str(uuid.uuid4())) \
         .replace("option_id", str(uuid.uuid4())).replace("lead_id", str(uuid.uuid4())).replace("sale_id", str(uuid.uuid4())) \
-        .replace("activity_id", str(uuid.uuid4())).replace("contact_id", str(uuid.uuid4()))
+        .replace("activity_id", str(uuid.uuid4())).replace("backup_id", str(uuid.uuid4())).replace("sample_id", str(uuid.uuid4())).replace("contact_id", str(uuid.uuid4()))
 
 
 def call(client, method, path, token=None):

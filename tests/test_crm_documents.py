@@ -1,4 +1,6 @@
 """Quotation and proforma PDFs, the spam check on enquiries, and the calling rules. Everything here is made up."""
+import os
+import sqlite3
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -355,7 +357,10 @@ def test_last_remark_and_leads_with_no_date_on_home(client, admin):
     assert row["last_remark"]["text"] == "Wants 3 inch rolls"
     home = client.get("/crm/home", headers=bearer(tok)).json()
     assert home["followups"]["no_date"] == []
-    client.patch(f"/crm/leads/{lead['id']}", headers=bearer(tok), json={"clear_followup": True})
+    r = client.patch(f"/crm/leads/{lead['id']}", headers=bearer(tok), json={"clear_followup": True})
+    assert r.status_code == 422 and reason(r) == "followup_required"          # an open lead keeps a date
+    with sqlite3.connect(os.environ["DATABASE_URL"].split("///", 1)[1]) as c:   # one from before that rule
+        c.execute("UPDATE crm_leads SET next_followup_on = NULL WHERE id = ?", (lead["id"].replace("-", ""),))
     home = client.get("/crm/home", headers=bearer(tok)).json()
     assert [(b["id"], b["last_remark"]["text"]) for b in home["followups"]["no_date"]] == [(lead["id"], "Wants 3 inch rolls")]
 

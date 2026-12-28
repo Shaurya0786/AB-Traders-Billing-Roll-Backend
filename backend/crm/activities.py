@@ -14,10 +14,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 
 from ..database import session
-from . import auth, followups
+from . import auth, followups, options, visits
 from .auth import Current, audit, utcnow
 from .common import err, iso, money_text, today
-from .leads import HOT_FIRST, contacts_of, document_out, get_lead, last_remarks, lead_out, names, sale_out
+from .leads import HOT_FIRST, contacts_of, document_out, get_lead, last_remarks, lead_out, names, note, sale_out
 from .models import Activity, Document, Lead, Sale
 
 router = APIRouter(prefix="/crm", tags=["crm"])
@@ -26,6 +26,9 @@ LOGGED_KINDS = ("call", "visit", "whatsapp", "meeting")
 Outcome = Literal["interested", "call_back", "no_answer", "wrong_number", "not_interested", "sold", "all_good", "complaint"]
 NO_ANSWER_COLD = 3   # this many calls in a row with no answer make a lead cold
 NO_ANSWER_DAYS = (1, 2, 7, 15)   # days to the next try after 1, 2, 3 and more calls in a row with no answer
+TIME = r"^([01]\d|2[0-3]):[0-5]\d$"
+STEPS = ("problem", "rate", "sample_sent", "sample_arrived", "approved", "packing", "shipped", "received", "feedback", "reorder")   # limits.py
+NO_REASON = "Not given"   # closed from a page opened before reasons were asked for
 NEED_DATE = ("interested", "call_back")   # these leads are open: they always have a next follow-up date
 
 # outcome -> (days to the next follow-up, or None to clear it; temperature; status)
@@ -53,14 +56,20 @@ class ActivityIn(BaseModel):
     lng: Optional[float] = Field(None, ge=-180, le=180)
     accuracy_m: Optional[float] = Field(None, ge=0, le=100000)
     followup_on: Optional[str] = None     # a date (YYYY-MM-DD) to use instead of the outcome's, or "none"
+    followup_time: Optional[str] = Field(None, pattern=TIME)   # when they named one
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
+    rate: Optional[str] = Field(None, max_length=200)          # the rate told to them, as said
+    reason: Optional[str] = Field(None, max_length=100)        # why not interested, from the list
 
 
 class ActivityDone(BaseModel):
     outcome: Outcome
     remark: Optional[str] = Field(None, max_length=2000)
     followup_on: Optional[str] = None
+    followup_time: Optional[str] = Field(None, pattern=TIME)
     temperature: Optional[Literal["hot", "warm", "cold"]] = None
+    rate: Optional[str] = Field(None, max_length=200)
+    reason: Optional[str] = Field(None, max_length=100)
 
 
 def parse_followup(raw: Optional[str]):
@@ -85,8 +94,9 @@ def need_remark(kind: str, remark: Optional[str]) -> str:
     return text
 
 
-def apply_outcome(lead: Lead, outcome: str, user_id, followup, temperature) -> None:
+async def apply_outcome(lead: Lead, body, user_id) -> None:
     """What an outcome does to the lead."""
+    outcome, followup, temperature = body.outcome, parse_followup(body.followup_on), body.temperature
     days, temp, status = RULES[outcome]
     if followup is None and outcome in NEED_DATE and lead.status != "won":
         raise err(422, "Pick the next follow-up date, so this lead is not forgotten.", "followup_required")
@@ -101,15 +111,25 @@ def apply_outcome(lead: Lead, outcome: str, user_id, followup, temperature) -> N
         lead.next_followup_on = today() + timedelta(days=days) if days is not None else None
     else:
         lead.next_followup_on = followup
+    lead.followup_time = body.followup_time if lead.next_followup_on else None
     if temperature:
         lead.temperature = temperature
     elif temp:
         lead.temperature = temp
     # a customer (won) stays a customer; anything else takes the outcome's status (a lost lead is reopened)
     if status and lead.status != "won":
-        if lead.status == "lost":
-            lead.lost_reason = lead.lost_note = None
+        lead.lost_reason = lead.lost_note = None
         lead.status = status
+        if outcome == "wrong_number":
+            lead.lost_reason = "Wrong number"
+        elif outcome == "not_interested":
+            if body.reason and body.reason not in await options.values("lost_reason"):
+                raise err(422, "Pick a reason from the list.", "bad_reason")
+            lead.lost_reason = body.reason or NO_REASON
+    rate = (body.rate or "").strip()
+    if rate:
+        lead.price_quoted, lead.rate_on = rate, today()
+        await note(lead.id, user_id, "rate", f"Rate told: {rate}")
     lead.last_contact_at, lead.last_contact_by = utcnow(), user_id
     lead.updated_at = utcnow()
 
@@ -140,12 +160,14 @@ async def log_activity(lead_id: UUID, body: ActivityIn, current: Current = Depen
             if not body.outcome:
                 raise err(422, "Pick what happened.", "outcome_required")
             a.outcome = body.outcome
-            apply_outcome(lead, body.outcome, current.user.id, parse_followup(body.followup_on), body.temperature)
+            await apply_outcome(lead, body, current.user.id)
             await followups.track(lead, current.user.id, contact=True)
         elif body.temperature:
             lead.temperature = body.temperature
     session.add(a)
     await session.flush()
+    if a.kind == "visit" and a.lat is not None and lead.shop_lat is None:   # the first visit says where the shop is
+        lead.shop_lat, lead.shop_lng, lead.shop_visit = a.lat, a.lng, str(a.id)
     await audit(current.user.id, "activity_logged", "lead", lead.id, kind=a.kind, outcome=a.outcome, state=a.state)
     await session.commit()
     return {"activity": activity_out(a, await names()),
@@ -172,7 +194,7 @@ async def finish_activity(activity_id: UUID, body: ActivityDone, current: Curren
         x.outcome, x.state, x.done_at = body.outcome, "done", now
         if x is not a:
             x.remark = a.remark
-    apply_outcome(lead, body.outcome, current.user.id, parse_followup(body.followup_on), body.temperature)
+    await apply_outcome(lead, body, current.user.id)
     await followups.track(lead, current.user.id, contact=True)
     for x in [a, *others]:
         await audit(current.user.id, "activity_logged", "lead", lead.id, kind=x.kind, outcome=x.outcome, state="done")
@@ -191,6 +213,8 @@ async def drop_pending(activity_id: UUID, current: Current = Depends(auth.staff)
     if a.state != "pending":
         raise err(409, "A logged entry stays on the timeline.", "done")
     lead = await session.get(Lead, a.lead_id)
+    if lead and lead.shop_visit == str(a.id):
+        lead.shop_lat = lead.shop_lng = lead.shop_visit = None
     if a.kind == "visit" and lead and lead.last_contact_at == a.created_at:
         # the visit marked the lead contacted when it started: go back to the contact before it
         prev = (await session.execute(
@@ -204,6 +228,25 @@ async def drop_pending(activity_id: UUID, current: Current = Depends(auth.staff)
     await session.delete(a)
     await session.commit()
     return {"ok": True}
+
+
+class VisitCheck(BaseModel):
+    ok: bool
+
+
+@router.post("/activities/{activity_id}/check")
+async def check_visit(activity_id: UUID, body: VisitCheck, current: Current = Depends(auth.admin)):
+    """An admin looked at a visit on the map: the right place, or not."""
+    a = await session.get(Activity, activity_id)
+    if not a or a.kind != "visit":
+        raise err(404, "No such visit.", "not_found")
+    lead = await session.get(Lead, a.lead_id)
+    a.checked = "ok" if body.ok else "bad"
+    if not body.ok and lead.shop_visit == str(a.id):   # not the shop after all: the next visit says where it is
+        lead.shop_lat = lead.shop_lng = lead.shop_visit = None
+    await audit(current.user.id, "visit_checked", "lead", lead.id, visit=str(a.id), ok=body.ok)
+    await session.commit()
+    return visits.proof(a, lead)
 
 
 # ---------- home ----------
@@ -265,6 +308,11 @@ async def home(current: Current = Depends(auth.staff)):
     reorder = await reorders_due(current, t)
     follow_ids = {l.id for l in follow}
     reorder = [r for r in reorder if r[0] not in follow_ids]
+    # what else is due: orders, samples and rates not on the follow-up list; and why a follow-up is due, when it is one of these
+    from . import limits
+    due = await limits.due(None if current.is_admin else current.user.id)
+    also = [r for r in due if r["kind"] in STEPS]
+    why = {r["id"]: limits.KINDS[r["kind"]] for r in reversed(also)}
 
     # Sales this month (by the Indian date): admins see everyone's, with each person's share; and requests waiting for
     # an admin (admins get them in To log; staff see the total of their own). One trip for both.
@@ -313,6 +361,7 @@ async def home(current: Current = Depends(auth.staff)):
 
     return {
         "today": t.isoformat(),
+        "past_limit": sum(r["late_days"] > 0 for r in due),
         "to_log": {
             "pending": [{**activity_out(a, who), "lead": brief(pend_leads[a.lead_id])} for a in pend if a.lead_id in pend_leads],
             "new_leads": [brief(l) for l in fresh],
@@ -321,7 +370,9 @@ async def home(current: Current = Depends(auth.staff)):
             "documents": [{**document_out(d, who), "lead": brief(known[d.lead_id])} for d in docs if d.lead_id in known],
         },
         "followups": {
-            "due": [brief(l, overdue_days=(t - l.next_followup_on).days) for l in follow],
+            "due": [brief(l, overdue_days=(t - l.next_followup_on).days, time=l.followup_time, why=why.get(str(l.id)),
+                          tries=l.no_answer_count or 0) for l in follow],
+            "steps": limits.grouped([r for r in also if r["id"] not in {str(i) for i in follow_ids}]),
             "no_date": [brief(l) for l in no_date],
             "reorders": [brief(reorder_leads[lid], expected_on=exp.isoformat(), usual_gap_days=gap, last_sale_on=last.isoformat())
                          for lid, exp, gap, last in sorted(reorder, key=lambda r: r[1]) if lid in reorder_leads],

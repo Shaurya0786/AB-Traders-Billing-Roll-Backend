@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 
 from ..database import session
-from . import auth
+from . import auth, visits
 from .auth import Current, audit
 from .common import IST, cell, err, iso, today
 from .leads import contacts_of, names
@@ -22,7 +22,7 @@ from .models import Activity, Lead
 
 router = APIRouter(prefix="/crm/entries", tags=["crm"])
 
-KINDS = ("call", "visit", "whatsapp", "meeting", "note", "added", "quote", "sale", "payment", "status", "import", "enquiry")
+KINDS = ("call", "visit", "whatsapp", "meeting", "note", "added", "quote", "sale", "payment", "status", "import", "enquiry", "rate", "sample", "order")
 PAGE = 100
 DAY = r"^\d{4}-\d{2}-\d{2}$"
 
@@ -73,6 +73,7 @@ async def _rows(acts: list, current: Current):
     return [{"id": str(a.id), "at": iso(a.done_at or a.created_at), "day": _day(a.done_at or a.created_at), "kind": a.kind,
              "state": a.state, "outcome": a.outcome, "remark": a.remark, "with_location": a.lat is not None,
              "user_id": str(a.user_id), "user": who.get(a.user_id, "—"), "lead_id": str(a.lead_id), "lead": lead_name(a.lead_id),
+             **({"proof": visits.proof(a, leads[a.lead_id])} if a.kind == "visit" and a.lead_id in leads else {}),
              "lead_open": bool(leads.get(a.lead_id)) and auth.owns(current, leads[a.lead_id].assigned_to)} for a in acts]
 
 

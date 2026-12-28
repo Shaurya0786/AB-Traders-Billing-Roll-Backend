@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select, update
 
 from ..database import session
-from . import auth, options
+from . import auth, notify, options
 from .auth import Current, audit, utcnow
 from .common import IST, err, today
 from .leads import HOT_FIRST, note
@@ -168,6 +168,9 @@ async def give(body: GiveIn, current: Current = Depends(auth.admin)):
             break
     await audit(current.user.id, "bank_given", "lead", None, each=body.each, source=body.source, city=body.city,
                 sheet_type=body.sheet_type, sheet=body.sheet, given={str(k): v for k, v in got.items()})
+    for uid, n in got.items():
+        if n:
+            await notify.tell([uid], "lead", f"{n} new lead{'s' if n > 1 else ''} to call", "Call them today or tomorrow.", "/home")
     await session.commit()
     return {"given": [{"id": str(u.id), "name": u.name, "count": got[u.id]} for u in users],
             "total": sum(got.values())}
