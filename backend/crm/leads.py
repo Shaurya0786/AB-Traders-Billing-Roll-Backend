@@ -333,9 +333,41 @@ def document_out(d: Document, who: dict) -> dict:
                        "quantity": l["quantity"], "hsn": l["hsn"], "about": " · ".join(v for _, v in l["specs"])} for l in x["lines"]]}
 
 
+class Missing(BaseModel):
+    """What the lead had no record of, asked for while saving a sale or samples."""
+    firm: Optional[str] = Field(None, max_length=200)
+    name: Optional[str] = Field(None, max_length=100)
+    address: Optional[str] = Field(None, max_length=1000)
+    city: Optional[str] = Field(None, max_length=100)
+    gstin: Optional[str] = Field(None, max_length=30)
+
+
+async def fill_missing(lead: Lead, m: Optional[Missing]) -> None:
+    """Fills only what is empty on the lead: what is already there is changed under Details, never by accident here."""
+    if not m:
+        return
+    for k in ("firm", "address", "city", "gstin"):
+        v = clean_gstin(m.gstin) if k == "gstin" else (getattr(m, k) or "").strip()
+        # an imported lead often has only its city in the address: that is no address yet
+        if v and (not getattr(lead, k) or (k == "address" and lead.address == lead.city)):
+            setattr(lead, k, v)
+    if (m.name or "").strip():
+        c = (await session.execute(select(Contact).where(Contact.lead_id == lead.id, Contact.is_primary.is_(True)))).scalar_one_or_none()
+        if c and not c.name:
+            c.name = m.name.strip()
+
+
+async def rate_told(lead: Lead, rate: Optional[str], by) -> None:
+    """A rate told to them, when it is not the one already on the lead."""
+    told = (rate or "").strip()
+    if told and told != lead.price_quoted:
+        lead.price_quoted, lead.rate_on = told, today()
+        await note(lead.id, by, "rate", f"Rate told: {told}")
+
+
 def sale_out(s: Sale, who: dict, payments: Optional[list] = None) -> dict:
     out = {"id": str(s.id), "lead_id": str(s.lead_id), "amount": money_text(s.amount), "sale_on": s.sale_on.isoformat(),
-           "products": s.products, "source": s.source, "closed_by": who.get(s.closed_by),
+           "products": s.products, "items": json.loads(s.items) if s.items else [], "quoted": s.quoted, "source": s.source, "closed_by": who.get(s.closed_by),
            "closed_by_id": str(s.closed_by) if s.closed_by else None,
            "received": money_text(s.received), "balance": money_text(s.amount - s.received),
            "payment_status": s.payment_status, "due_on": s.due_on.isoformat() if s.due_on else None, "note": s.note,

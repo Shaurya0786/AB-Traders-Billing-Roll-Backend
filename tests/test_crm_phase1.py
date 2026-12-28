@@ -395,3 +395,60 @@ def test_only_the_last_backups_are_kept(client, admin):
     for _ in range(KEEP + 1):
         client.post("/crm/backups", headers=bearer(admin))
     assert len(client.get("/crm/backups", headers=bearer(admin)).json()["backups"]) == KEEP
+
+
+# ---------- what was ordered, the price quoted, and details that were missing ----------
+
+GST = "03ABMPD5870E1ZW"   # the firm's own, printed on the website
+
+
+def test_sale_keeps_what_was_ordered_and_fills_missing_details(client, admin):
+    tok, _ = person(client, admin, "items1")
+    lead = new_lead(client, tok, "9000007101")
+    client.patch(f"/crm/leads/{lead['id']}", headers=bearer(tok), json={"price_quoted": "Rs 9 a roll", "city": "Ludhiana"})
+    items = [{"what": "57 mm x 15 m", "quantity": 100, "unit": "roll", "rate": "8.50"}, {"what": "Labels 50 x 25", "quantity": 2, "rate": 110}]
+    r = client.post(f"/crm/leads/{lead['id']}/sales", headers=bearer(tok), json={
+        "items": items, "missing": {"firm": "Test Mart", "name": "Asha", "address": "Test Road 1", "city": "Mohali", "gstin": GST.lower()}})
+    assert r.status_code == 201, r.text
+    s = r.json()
+    assert s["amount"] == "1070.00" and s["quoted"] == "Rs 9 a roll" and s["products"] == "57 mm x 15 m, Labels 50 x 25"
+    assert s["items"][0] == {"what": "57 mm x 15 m", "quantity": "100", "unit": "roll", "rate": "8.50", "amount": "850.00", "quoted": None}
+    l = page(client, tok, lead["id"])["lead"]
+    assert (l["firm"], l["name"], l["address"], l["gstin"]) == ("Test Mart", "Asha", "Test Road 1", GST)
+    assert l["city"] == "Ludhiana"   # already there: not overwritten
+    waiting = client.get("/crm/sales/requests", headers=bearer(admin)).json()["sales"]
+    assert next(x for x in waiting if x["id"] == s["id"])["address"] == "Test Road 1"
+    client.post(f"/crm/sales/{s['id']}/approve", headers=bearer(admin), json={})
+    o = next(x for x in client.get("/crm/orders", headers=bearer(tok)).json()["orders"] if x["id"] == s["id"])
+    assert o["address"] == "Test Road 1" and len(o["items"]) == 2
+
+
+def test_sale_items_refused(client, admin):
+    tok, _ = person(client, admin, "items2")
+    lead, other = new_lead(client, tok, "9000007102"), new_lead(client, tok, "9000007103")
+    url = f"/crm/leads/{lead['id']}/sales"
+    good = {"what": "57 x 15", "quantity": 10, "rate": 9}
+    for bad in ({**good, "quantity": 0}, {**good, "rate": -1}, {**good, "what": "  "}, {**good, "quote_id": other["id"]}, {**good, "quantity": 9_999_999, "rate": 9_999_999}):
+        assert client.post(url, headers=bearer(tok), json={"items": [bad]}).status_code == 422, bad
+    # a wrong GST number stops the whole save: nothing half done
+    assert client.post(url, headers=bearer(tok), json={"items": [good], "missing": {"address": "X", "gstin": "03WRONG"}}).status_code == 422
+    p = page(client, tok, lead["id"])
+    assert p["sales"] == [] and p["lead"]["address"] is None
+    # the amount agreed may differ from the lines added up
+    assert client.post(url, headers=bearer(tok), json={"items": [good], "amount": 85}).json()["amount"] == "85.00"
+
+
+def test_samples_keep_the_rate_and_fill_the_address(client, admin):
+    tok, _ = person(client, admin, "items3")
+    lead = new_lead(client, tok, "9000007104")
+    r = client.post(f"/crm/leads/{lead['id']}/samples", headers=bearer(tok), json={"what": "57 x 15, 2 rolls", "rate": "Rs 9 a roll", "missing": {"address": "Test Road 4", "city": "Mohali"}})
+    assert r.status_code == 201 and r.json()["rate"] == "Rs 9 a roll", r.text
+    p = page(client, tok, lead["id"])
+    assert (p["lead"]["address"], p["lead"]["price_quoted"], p["lead"]["rate_on"]) == ("Test Road 4", "Rs 9 a roll", T.isoformat())
+    # an imported lead with only its city in the address still needs one
+    client.patch(f"/crm/leads/{lead['id']}", headers=bearer(tok), json={"address": "Mohali"})
+    client.post(f"/crm/leads/{lead['id']}/samples", headers=bearer(tok), json={"what": "57 x 25", "missing": {"address": "Test Road 5"}})
+    assert page(client, tok, lead["id"])["lead"]["address"] == "Test Road 5"
+    # the same rate again is not told twice
+    client.post(f"/crm/leads/{lead['id']}/samples", headers=bearer(tok), json={"what": "79 x 50", "rate": "Rs 9 a roll"})
+    assert sum(a["kind"] == "rate" for a in page(client, tok, lead["id"])["timeline"]) == 1

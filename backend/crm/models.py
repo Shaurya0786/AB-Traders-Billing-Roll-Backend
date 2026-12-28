@@ -192,6 +192,8 @@ class Sale(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     sale_on: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     products: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    items: Mapped[Optional[str]] = mapped_column(Text, nullable=True)                   # JSON: what was ordered, each with its quantity, rate and quoted price
+    quoted: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)           # the rate they had been told when it was sold
     source: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)           # the lead's source when sold
     quote_id: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("crm_quotes.id", ondelete="SET NULL"), nullable=True)
     received: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal("0"))
@@ -225,6 +227,7 @@ class Sample(Base):
     user_id: Mapped[Optional[UUID]] = mapped_column(Uuid, ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
     what: Mapped[str] = mapped_column(String(200), nullable=False)
     how: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)             # courier and its number, or by hand
+    rate: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)            # the rate told with them
     sent_on: Mapped[date] = mapped_column(Date, nullable=False)
     state: Mapped[str] = mapped_column(String(10), nullable=False, default="sent", index=True)
     due_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)

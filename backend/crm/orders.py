@@ -120,5 +120,5 @@ async def orders(current: Current = Depends(auth.staff)):
     def one(s: Sale, l: Lead) -> dict:
         c = cs.get(l.id, [])
         return {**sale_out(s, who), "firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None,
-                "assigned_name": who.get(l.assigned_to)}
+                "address": l.address, "city": l.city, "assigned_name": who.get(l.assigned_to)}
     return {"orders": [one(s, l) for s, l in rows if s.stage], "not_set": [one(s, l) for s, l in rows if not s.stage]}

@@ -1,5 +1,6 @@
 """Money: calculator quotes saved to a lead, sales closed (amount before GST), payments received against them, the
 pending list by age, a lead marked lost with its reason, and the admins' reports."""
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, Optional
@@ -15,7 +16,7 @@ from ..quotes.service import QuoteService, inr
 from . import auth, followups, notify, options, orders
 from .auth import Current, audit, utcnow
 from .common import IST, err, iso, money_text, parse_money, today
-from .leads import contacts_of, get_lead, lead_out, names, note, sale_out
+from .leads import Missing, contacts_of, fill_missing, get_lead, lead_out, names, note, sale_out
 from .models import Activity, Lead, Payment, Quote, Sale, StaffUser
 
 router = APIRouter(prefix="/crm", tags=["crm"])
@@ -60,8 +61,33 @@ def status_of(amount: Decimal, received: Decimal) -> str:
     return "received" if received >= amount else "part" if received > 0 else "pending"
 
 
+class ItemIn(BaseModel):
+    what: str = Field(..., min_length=1, max_length=200)                      # "57 mm x 15 m, 55 gsm"
+    quantity: Decimal = Field(..., gt=0, le=Decimal("10000000"), decimal_places=2)
+    unit: str = Field("roll", max_length=20)
+    rate: Decimal = Field(..., gt=0, le=Decimal("10000000"), decimal_places=2)   # before GST
+    quote_id: Optional[UUID] = None                                          # the saved quote it came from
+
+
+async def ordered(items: list[ItemIn], lead: Lead) -> list[dict]:
+    """What was ordered, each line with the price quoted for it (read from the saved quote, not from the page)."""
+    ids = [i.quote_id for i in items if i.quote_id]
+    quotes = {q.id: q for q in (await session.execute(select(Quote).where(Quote.id.in_(ids), Quote.lead_id == lead.id))).scalars()} if ids else {}
+    if set(ids) - set(quotes):
+        raise err(422, "That quote is not on this lead.", "bad_quote")
+    out = []
+    for i in items:
+        if not i.what.strip():
+            raise err(422, "Say what was ordered on each line.", "what_required")
+        out.append({"what": i.what.strip(), "quantity": f"{i.quantity.normalize():f}", "unit": i.unit.strip() or "roll", "rate": money_text(i.rate),
+                    "amount": money_text((i.rate * i.quantity).quantize(PAISA)), "quoted": quotes[i.quote_id].unit_price if i.quote_id else None})
+    return out
+
+
 class SaleIn(BaseModel):
-    amount: Optional[Decimal] = Field(None, gt=0, le=Decimal("100000000"))   # before GST; or from the quote
+    amount: Optional[Decimal] = Field(None, gt=0, le=Decimal("100000000"))   # before GST; or the items added up, or from the quote
+    items: list[ItemIn] = Field(default_factory=list, max_length=15)
+    missing: Optional[Missing] = None
     quote_id: Optional[UUID] = None
     sale_on: Optional[date] = None                                           # default today
     products: Optional[str] = Field(None, max_length=255)
@@ -81,9 +107,12 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
         quote = await session.get(Quote, body.quote_id)
         if not quote or quote.lead_id != lead.id:
             raise err(422, "That quote is not on this lead.", "bad_quote")
-    amount = body.amount or (quote.amount if quote else None)
+    items = await ordered(body.items, lead)
+    amount = body.amount or sum((Decimal(i["amount"]) for i in items), Decimal("0")) or (quote.amount if quote else None)
     if not amount:
         raise err(422, "Enter the sale amount before GST.", "amount_required")
+    if amount > 100_000_000:
+        raise err(422, "That amount is too big. Check the quantity and rate.", "too_big")
     amount = Decimal(amount).quantize(PAISA)
     sale_on = body.sale_on or today()
     if sale_on > today():
@@ -100,13 +129,15 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
             raise err(422, "For a part payment, enter how much was received (less than the amount).", "bad_received")
     else:
         received = Decimal("0")
+    await fill_missing(lead, body.missing)
     if body.credit_days is not None:
         lead.credit_days = body.credit_days
     credit = lead.credit_days or 0
     approved = current.is_admin
     now = utcnow()
     s = Sale(lead_id=lead.id, closed_by=current.user.id, amount=amount, sale_on=sale_on,
-             products=(body.products or "").strip() or (quote.title[:255] if quote else lead.product),
+             products=(body.products or "").strip() or ", ".join(i["what"] for i in items)[:255] or (quote.title[:255] if quote else lead.product),
+             items=json.dumps(items, ensure_ascii=False) if items else None, quoted=lead.price_quoted,
              source=lead.source, quote_id=quote.id if quote else None, received=received,
              payment_status=status_of(amount, received),
              due_on=None if received >= amount else sale_on + timedelta(days=credit),
@@ -222,9 +253,9 @@ async def withdraw(sale_id: UUID, current: Current = Depends(auth.staff)):
 
 
 def customer(l: Lead, cs: dict) -> dict:
-    """Who bought: the firm, and the first contact's name and phone (a sale with no firm still names someone)."""
+    """Who bought and where it goes: the firm, the first contact's name and phone (a sale with no firm still names someone), the address."""
     c = cs.get(l.id, [])
-    return {"firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None}
+    return {"firm": l.firm, "name": c[0].name if c else None, "phone": c[0].phone if c else None, "address": l.address, "city": l.city}
 
 
 @router.get("/sales/requests")

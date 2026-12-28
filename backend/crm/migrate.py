@@ -26,6 +26,8 @@ NEW_COLUMNS = [
     ("crm_sales", "transport", "VARCHAR(100)"),
     ("crm_sales", "bilty_no", "VARCHAR(60)"),
     ("crm_sales", "boxes", "INTEGER"),
+    ("crm_sales", "items", "TEXT"),
+    ("crm_sales", "quoted", "VARCHAR(200)"),
 ]
 
 

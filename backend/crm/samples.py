@@ -11,7 +11,7 @@ from ..database import session
 from . import auth, followups
 from .auth import Current, audit, utcnow
 from .common import err, today
-from .leads import get_lead, names, note
+from .leads import Missing, fill_missing, get_lead, names, note, rate_told
 from .models import Lead, Sample
 
 router = APIRouter(prefix="/crm", tags=["crm"])
@@ -23,7 +23,7 @@ AGAIN_DAYS = 2     # not come yet: ask again
 
 def out(x: Sample, who: dict) -> dict:
     day = lambda d: d.isoformat() if d else None
-    return {"id": str(x.id), "what": x.what, "how": x.how, "sent_on": day(x.sent_on), "state": x.state, "due_on": day(x.due_on),
+    return {"id": str(x.id), "what": x.what, "how": x.how, "rate": x.rate, "sent_on": day(x.sent_on), "state": x.state, "due_on": day(x.due_on),
             "late_days": max((today() - x.due_on).days, 0) if x.due_on and x.state != "done" else 0,
             "arrived_on": day(x.arrived_on), "result": x.result, "note": x.note, "by": who.get(x.user_id)}
 
@@ -47,6 +47,8 @@ class SampleIn(BaseModel):
     how: Optional[str] = Field(None, max_length=100)
     by_hand: bool = False            # given in person: it has arrived
     ask_on: Optional[date] = None
+    rate: Optional[str] = Field(None, max_length=200)   # the rate told with them
+    missing: Optional[Missing] = None
 
 
 @router.post("/leads/{lead_id}/samples", status_code=201)
@@ -55,7 +57,9 @@ async def add_sample(lead_id: UUID, body: SampleIn, current: Current = Depends(a
     if not body.what.strip():
         raise err(422, "Say which samples.", "what_required")
     t = today()
-    x = Sample(lead_id=lead.id, user_id=current.user.id, what=body.what.strip(), how="By hand" if body.by_hand else (body.how or "").strip() or None,
+    await fill_missing(lead, body.missing)
+    await rate_told(lead, body.rate, current.user.id)
+    x = Sample(lead_id=lead.id, user_id=current.user.id, what=body.what.strip(), rate=(body.rate or "").strip() or None, how="By hand" if body.by_hand else (body.how or "").strip() or None,
                sent_on=t, state="arrived" if body.by_hand else "sent", arrived_on=t if body.by_hand else None,
                due_on=good_day(body.ask_on, TRY_DAYS if body.by_hand else ARRIVE_DAYS), created_at=utcnow())
     session.add(x)
