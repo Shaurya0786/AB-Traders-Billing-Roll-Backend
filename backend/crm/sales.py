@@ -12,7 +12,7 @@ from sqlalchemy import and_, func, or_, select
 from ..database import session
 from ..quotes.schemas import QuoteRequest
 from ..quotes.service import QuoteService, inr
-from . import auth, followups, options
+from . import auth, followups, notify, options, orders
 from .auth import Current, audit, utcnow
 from .common import IST, err, iso, money_text, parse_money, today
 from .leads import contacts_of, get_lead, lead_out, names, note, sale_out
@@ -45,7 +45,7 @@ async def save_quote(lead_id: UUID, body: QuoteRequest, current: Current = Depen
               request=body.model_dump_json(), created_at=utcnow())
     session.add(q)
     await session.flush()
-    lead.price_quoted = q.unit_price
+    lead.price_quoted, lead.rate_on = q.unit_price, today()
     lead.updated_at = utcnow()
     await note(lead.id, current.user.id, "quote", q.title, ref_id=q.id)
     await audit(current.user.id, "quote_saved", "lead", lead.id, quote=str(q.id))
@@ -70,6 +70,7 @@ class SaleIn(BaseModel):
     credit_days: Optional[int] = Field(None, ge=0, le=365)                     # saved on the lead for next time
     note: Optional[str] = Field(None, max_length=2000)
     followup_on: Optional[date] = None                                       # the after-sale call; default a week on
+    ship_by: Optional[date] = None                                           # the day promised to the customer
 
 
 @router.post("/leads/{lead_id}/sales", status_code=201)
@@ -89,6 +90,8 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
         raise err(422, "The sale date is in the future.", "bad_date")
     if body.followup_on and not today() < body.followup_on <= today() + timedelta(days=366):
         raise err(422, "Pick an after-sale follow-up date after today.", "bad_date")
+    if body.ship_by and not sale_on <= body.ship_by <= today() + timedelta(days=366):
+        raise err(422, "The day promised for shipping cannot be before the sale.", "bad_date")
     if body.payment == "received":
         received = amount
     elif body.payment == "part":
@@ -107,7 +110,7 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
              source=lead.source, quote_id=quote.id if quote else None, received=received,
              payment_status=status_of(amount, received),
              due_on=None if received >= amount else sale_on + timedelta(days=credit),
-             note=(body.note or "").strip() or None, created_at=now, followup_on=body.followup_on,
+             note=(body.note or "").strip() or None, created_at=now, followup_on=body.followup_on, ship_by=body.ship_by,
              approval="approved" if approved else "pending",
              decided_by=current.user.id if approved else None, decided_at=now if approved else None)
     session.add(s)
@@ -118,7 +121,7 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
     lead.last_contact_at, lead.last_contact_by = now, current.user.id
     lead.updated_at = now
     if approved:
-        won(lead, s)
+        await won(lead, s)
     await followups.track(lead, current.user.id, contact=True)   # the sale is contact: the open follow-up is done
     if approved:
         await note(lead.id, current.user.id, "sale", f"Sale {rs(amount)} before GST", ref_id=s.id)
@@ -126,17 +129,21 @@ async def add_sale(lead_id: UUID, body: SaleIn, current: Current = Depends(auth.
         await note(lead.id, current.user.id, "sale", f"Sale {rs(amount)} before GST, sent for approval", ref_id=s.id)
     await audit(current.user.id, "sale_added" if approved else "sale_requested", "sale", s.id, lead=str(lead.id),
                 amount=str(amount), payment=s.payment_status)
+    if not approved:
+        await notify.tell(await notify.admins(), "approve", f"Sale to approve: {rs(amount)}",
+                          f"{notify.lead_name(lead, (await contacts_of([lead.id])).get(lead.id, []))}, by {current.user.name}", f"/lead/{lead.id}")
     await session.commit()
     return sale_out(s, await names())
 
 
-def won(lead: Lead, s: Sale) -> None:
+async def won(lead: Lead, s: Sale) -> None:
     """An approved sale makes the lead a customer, with an after-sale follow-up (a week on, or the date picked).
     Money still owed shows under Payments pending with its due date."""
-    if lead.status == "lost":
-        lead.lost_reason = lead.lost_note = None
+    lead.lost_reason = lead.lost_note = None
     lead.status, lead.temperature = "won", "hot"
-    lead.next_followup_on = followups.after_sale_date(s.sale_on, s.followup_on)
+    lead.next_followup_on, lead.followup_time = followups.after_sale_date(s.sale_on, s.followup_on), None
+    orders.start(s)
+    await orders.finish_earlier(s)
     lead.updated_at = utcnow()
 
 
@@ -168,13 +175,21 @@ async def approve(sale_id: UUID, body: ApproveIn, current: Current = Depends(aut
         s.payment_status = status_of(s.amount, s.received)
         s.due_on = None if s.received >= s.amount else s.sale_on + timedelta(days=lead.credit_days or 0)
     s.approval, s.decided_by, s.decided_at = "approved", current.user.id, utcnow()
-    won(lead, s)
+    await won(lead, s)
     await followups.track(lead, current.user.id, close_as="closed")
     changed = f" (amount changed from {rs(old)})" if s.amount != old else ""
     await note(lead.id, current.user.id, "sale", f"Sale {rs(s.amount)} approved{changed}", ref_id=s.id)
     await audit(current.user.id, "sale_approved", "sale", s.id, amount=str(s.amount), **({"was": str(old)} if changed else {}))
+    await decided(s, lead, current, f"Sale approved: {rs(s.amount)}", None)
     await session.commit()
     return sale_out(s, await names())
+
+
+async def decided(s: Sale, lead: Lead, current: Current, title: str, why: Optional[str]) -> None:
+    """Tell whoever sent the sale."""
+    if s.closed_by and s.closed_by != current.user.id:
+        name = notify.lead_name(lead, (await contacts_of([lead.id])).get(lead.id, []))
+        await notify.tell([s.closed_by], "decided", title, f"{name}. {why}" if why else name, f"/lead/{lead.id}")
 
 
 class RejectIn(BaseModel):
@@ -188,6 +203,7 @@ async def reject(sale_id: UUID, body: RejectIn, current: Current = Depends(auth.
     s.reject_reason = body.reason.strip()
     await note(s.lead_id, current.user.id, "sale", f"Sale {rs(s.amount)} not approved: {s.reject_reason}", ref_id=s.id)
     await audit(current.user.id, "sale_rejected", "sale", s.id, reason=s.reject_reason)
+    await decided(s, await session.get(Lead, s.lead_id), current, f"Sale not approved: {rs(s.amount)}", s.reject_reason)
     await session.commit()
     return sale_out(s, await names())
 
@@ -318,7 +334,7 @@ async def mark_lost(lead_id: UUID, body: LostIn, current: Current = Depends(auth
         raise err(422, "Pick a reason from the list.", "bad_reason")
     lead.status, lead.lost_reason = "lost", body.reason
     lead.lost_note = (body.note or "").strip() or None
-    lead.temperature, lead.next_followup_on = "cold", None
+    lead.temperature, lead.next_followup_on, lead.followup_time = "cold", None, None
     lead.updated_at = utcnow()
     await followups.track(lead, current.user.id)
     await note(lead.id, current.user.id, "status", f"Lost: {body.reason}" + (f". {lead.lost_note}" if lead.lost_note else ""))
@@ -431,7 +447,7 @@ async def reports(current: Current = Depends(auth.admin), months: int = Query(6,
     for st, reason, n in (await session.execute(select(Lead.status, Lead.lost_reason, func.count())
                                                 .group_by(Lead.status, Lead.lost_reason))).all():
         statuses[st] = statuses.get(st, 0) + n
-        if st == "lost":
+        if st in followups.CLOSED_STATUSES:
             lost[reason or "Not set"] = lost.get(reason or "Not set", 0) + n
     owed = [(s.amount, s.received) for s in loaded if s.approval == "approved" and s.payment_status != "received"]
 

@@ -24,7 +24,7 @@ from ..database import session
 from ..models import PricingSetting
 from ..quotes.schemas import QuoteRequest
 from ..quotes.service import QuoteService, inr, money, plain
-from . import auth, followups
+from . import auth, followups, notify
 from .auth import Current, audit, utcnow
 from .common import STATES, clean_gstin, err, money_text, parse_money, today
 from .leads import contacts_of, document_out, get_lead, names, note
@@ -317,6 +317,7 @@ async def _make(lead_id: UUID, body: DocumentIn, current: Current) -> dict:
         if getattr(b, k) and not getattr(lead, k):
             setattr(lead, k, getattr(b, k))
     # someone was sent a price: they are followed up
+    lead.rate_on = t
     if not lead.next_followup_on and lead.status not in followups.CLOSED_STATUSES:
         lead.next_followup_on = t + timedelta(days=FOLLOW_DAYS)
         await followups.track(lead, current.user.id)
@@ -324,6 +325,8 @@ async def _make(lead_id: UUID, body: DocumentIn, current: Current) -> dict:
     await note(lead.id, current.user.id, "quote", " ".join(x for x in (SHORT[body.kind], d.number) if x)
                + (f", {inr(total)} with GST" if total is not None else ", rates only") + ("" if ready else ", sent for approval"),
                ref_id=d.id)
+    if not ready:
+        await notify.tell(await notify.admins(), "approve", "Proforma invoice to approve", f"{b.firm or b.name or 'No name'}, by {current.user.name}", f"/lead/{lead.id}")
     await audit(current.user.id, "document_made" if ready else "document_requested", "document", d.id, lead=str(lead.id), number=d.number, total=money_text(total))
     await session.commit()
     return {**document_out(d, await names()), "next_followup_on": lead.next_followup_on.isoformat() if lead.next_followup_on else None}
@@ -346,6 +349,8 @@ async def _approve(document_id: UUID, current: Current) -> dict:
     await issue(d, json.loads(d.data))
     await note(d.lead_id, current.user.id, "quote", f"Proforma invoice {d.number}, {inr(d.total)} with GST, approved", ref_id=d.id)
     await audit(current.user.id, "document_approved", "document", d.id, number=d.number, total=money_text(d.total))
+    if d.user_id and d.user_id != current.user.id:
+        await notify.tell([d.user_id], "decided", f"Proforma invoice {d.number} approved", "Open the lead to share it.", f"/lead/{d.lead_id}")
     await session.commit()
     return document_out(d, await names())
 
@@ -365,6 +370,8 @@ async def reject(document_id: UUID, body: RejectIn, current: Current = Depends(a
     d.approval, d.decided_by, d.decided_at, d.reject_reason = "rejected", current.user.id, utcnow(), body.reason.strip()
     await note(d.lead_id, current.user.id, "quote", f"Proforma invoice of {inr(d.total)} not approved: {d.reject_reason}", ref_id=d.id)
     await audit(current.user.id, "document_rejected", "document", d.id, reason=d.reject_reason)
+    if d.user_id and d.user_id != current.user.id:
+        await notify.tell([d.user_id], "decided", "Proforma invoice not approved", d.reject_reason, f"/lead/{d.lead_id}")
     await session.commit()
     return document_out(d, await names())
 

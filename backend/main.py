@@ -2,7 +2,7 @@ import logging
 import os
 import uuid
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 
 from .database import async_session_factory, engine, Base
 from .products import router as products_router
@@ -11,6 +11,7 @@ from .stats import router as stats_router
 from .quotes import router as quotes_router
 from .crm import activities as crm_activities, bank as crm_bank, entries as crm_entries, importer as crm_importer, leads as crm_leads
 from .crm import documents as crm_documents, options as crm_options, router_auth as crm_auth_router, sales as crm_sales
+from .crm import backup as crm_backup, limits as crm_limits, notify as crm_notify, orders as crm_orders, samples as crm_samples, team as crm_team
 from .crm.migrate import add_columns, backfill_sheets
 from .crm.models import CRM_TABLES
 from .middlewares.sqlalchemy import SQLAlchemyMiddleware
@@ -60,19 +61,13 @@ async def init_tables():
     logger.info("Tables created.")
 
 # Include Routers
-app.include_router(inquiries_router.router)
+app.include_router(inquiries_router.router, dependencies=[Depends(crm_notify.after)])
 app.include_router(products_router.router)
 app.include_router(stats_router.router)
 app.include_router(quotes_router.router)
-app.include_router(crm_auth_router.router)
-app.include_router(crm_options.router)
-app.include_router(crm_leads.router)
-app.include_router(crm_activities.router)
-app.include_router(crm_sales.router)
-app.include_router(crm_documents.router)
-app.include_router(crm_importer.router)
-app.include_router(crm_entries.router)
-app.include_router(crm_bank.router)
+for part in (crm_auth_router, crm_options, crm_leads, crm_activities, crm_sales, crm_orders, crm_samples, crm_documents, crm_importer,
+             crm_entries, crm_bank, crm_limits, crm_notify, crm_team, crm_backup):
+    app.include_router(part.router, dependencies=[Depends(crm_notify.after)])
 
 @app.get("/health")
 async def health_check():

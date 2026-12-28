@@ -87,6 +87,8 @@ def test_follow_ups_done_late_moved_missed_and_after_sale(client, admin):
     assert page(client, tok, c)["lead"]["next_followup_on"] == (t + timedelta(days=7)).isoformat()
     log(client, tok, c)                                     # the after-sale call
     got = counts(client, admin, uid, days)
+    if (t + timedelta(days=7)).month != t.month:            # due next month: counted there, once it starts
+        got["after_sale_due"], got["after_sale_done"], got["done"] = got["after_sale_due"] + 1, got["after_sale_done"] + 1, got["done"] + 1
     assert got["after_sale_due"] == 1 and got["after_sale_done"] == 1 and got["done"] == 3
 
     d = new_lead(client, tok, "9000060004", firm="Follow Test Four")["id"]
@@ -238,6 +240,7 @@ def test_old_tables_get_the_sheet_columns_and_names():
     with sqlite3.connect(path) as c:
         c.execute("CREATE TABLE staff_users (id CHAR(32) PRIMARY KEY, name VARCHAR(100))")
         c.execute("CREATE TABLE crm_leads (id CHAR(32) PRIMARY KEY, firm VARCHAR(200))")
+        c.execute("CREATE TABLE crm_sales (id CHAR(32) PRIMARY KEY)")
         c.execute("CREATE TABLE crm_activities (id CHAR(32) PRIMARY KEY, lead_id CHAR(32), kind VARCHAR(20), remark TEXT, created_at DATETIME)")
         for n, remark in enumerate(["From Old List.xlsx", "From Old List.xlsx: called twice", "From notes: x.csv", "Lead added"]):
             c.execute("INSERT INTO crm_leads VALUES (?, ?)", (f"{n:032d}", f"Old Firm {n}"))

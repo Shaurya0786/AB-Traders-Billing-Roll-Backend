@@ -11,3 +11,4 @@ greenlet
 python-dotenv
 openpyxl
 fpdf2
+pywebpush==2.5.0
